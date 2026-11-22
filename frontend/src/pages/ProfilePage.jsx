@@ -32,7 +32,11 @@ import {
   UserCheck,
   Send,
   Camera,
-  Upload
+  Upload,
+  FileText,
+  Eye,
+  Layers,
+  Search
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { competencyService } from '../services/competencyService';
@@ -96,10 +100,21 @@ export const ProfilePage = () => {
     supervisor_phone: ''
   });
 
-  // Add Certification Modal state
+  // Add / Resubmit Certification Modal state
   const [isAddCertOpen, setIsAddCertOpen] = useState(false);
   const [isSavingCert, setIsSavingCert] = useState(false);
+  const [editingCertId, setEditingCertId] = useState(null);
+  const [editingCertHasDoc, setEditingCertHasDoc] = useState(false);
+  const [editingCertDocName, setEditingCertDocName] = useState('');
+  const [removeExistingDoc, setRemoveExistingDoc] = useState(false);
+  const [certFile, setCertFile] = useState(null);
+  const [certUploadProgress, setCertUploadProgress] = useState(0);
+  const [uploadPolicy, setUploadPolicy] = useState({
+    max_file_size_bytes: 5 * 1024 * 1024,
+    allowed_extensions: ['pdf', 'jpg', 'jpeg', 'png']
+  });
   const [certForm, setCertForm] = useState({
+    certification_id: '',
     certification_name: '',
     issuing_organization: '',
     certificate_number: '',
@@ -107,6 +122,18 @@ export const ProfilePage = () => {
     issue_date: '',
     expiry_date: ''
   });
+
+  // Skills & Specialisations state
+  const [certificationCatalogue, setCertificationCatalogue] = useState([]);
+  const [skillsCatalogue, setSkillsCatalogue] = useState([]);
+  const [availableCategories, setAvailableCategories] = useState([]);
+  const [agentSkills, setAgentSkills] = useState([]);
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState([]);
+  const [skillSearch, setSkillSearch] = useState('');
+  const [skillCategoryFilter, setSkillCategoryFilter] = useState('ALL');
+  const [selectedProficiency, setSelectedProficiency] = useState('INTERMEDIATE');
+  const [isSavingSkills, setIsSavingSkills] = useState(false);
+  const [isSavingCategories, setIsSavingCategories] = useState(false);
 
   // Delete Confirmation state
   const [deleteDialog, setDeleteDialog] = useState({
@@ -133,10 +160,12 @@ export const ProfilePage = () => {
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const [profileRes, expRes, certRes] = await Promise.all([
+      const [profileRes, expRes, certRes, catalogueRes, profileSkillsRes] = await Promise.all([
         competencyService.getProfile().catch(() => null),
         competencyService.getExperiences().catch(() => null),
-        competencyService.getCertifications().catch(() => null)
+        competencyService.getCertifications().catch(() => null),
+        competencyService.getSkillsCatalogue().catch(() => null),
+        competencyService.getProfileSkills().catch(() => null)
       ]);
 
       if (profileRes?.data) {
@@ -161,6 +190,20 @@ export const ProfilePage = () => {
 
       if (certRes?.data) {
         setCertifications(certRes.data);
+      }
+
+      if (catalogueRes?.data) {
+        setSkillsCatalogue(catalogueRes.data.skills || []);
+        setAvailableCategories(catalogueRes.data.categories || []);
+        setCertificationCatalogue(catalogueRes.data.certifications || []);
+        if (catalogueRes.data.upload_policy) {
+          setUploadPolicy(catalogueRes.data.upload_policy);
+        }
+      }
+
+      if (profileSkillsRes?.data) {
+        setAgentSkills(profileSkillsRes.data.skills || []);
+        setSelectedCategoryIds((profileSkillsRes.data.categories || []).map(c => c.category_id));
       }
     } catch {
       setErrorMessage('Failed to load profile details. Please check connection and refresh.');
@@ -305,32 +348,184 @@ export const ProfilePage = () => {
     }
   };
 
-  // Certification form submission
+  const resetCertModalState = () => {
+    setIsAddCertOpen(false);
+    setEditingCertId(null);
+    setEditingCertHasDoc(false);
+    setEditingCertDocName('');
+    setRemoveExistingDoc(false);
+    setCertFile(null);
+    setCertUploadProgress(0);
+    setCertForm({
+      certification_id: '',
+      certification_name: '',
+      issuing_organization: '',
+      certificate_number: '',
+      credential_url: '',
+      issue_date: '',
+      expiry_date: ''
+    });
+  };
+
+  const openNewCertModal = () => {
+    resetCertModalState();
+    setIsAddCertOpen(true);
+  };
+
+  const openResubmitCertModal = (cert) => {
+    setEditingCertId(cert.agent_certification_id || cert.agent_cert_id);
+    setEditingCertHasDoc(Boolean(cert.has_document));
+    setEditingCertDocName(cert.document_original_name || 'Attached Document');
+    setRemoveExistingDoc(false);
+    setCertFile(null);
+    setCertUploadProgress(0);
+    setCertForm({
+      certification_id: cert.certification_id ? String(cert.certification_id) : '',
+      certification_name: cert.certification_name || '',
+      issuing_organization: cert.issuing_organization || '',
+      certificate_number: cert.certificate_number || '',
+      credential_url: cert.credential_url || '',
+      issue_date: cert.issue_date ? String(cert.issue_date).slice(0, 10) : '',
+      expiry_date: cert.expiry_date ? String(cert.expiry_date).slice(0, 10) : ''
+    });
+    setIsAddCertOpen(true);
+  };
+
+  const handleCertFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
+    const allowedExts = uploadPolicy?.allowed_extensions || ['pdf', 'jpg', 'jpeg', 'png'];
+    if (!allowedExts.includes(ext)) {
+      showNotification('Unsupported file format. Please select a PDF, JPG/JPEG, or PNG file.', 'error');
+      e.target.value = '';
+      return;
+    }
+    const maxBytes = uploadPolicy?.max_file_size_bytes || (5 * 1024 * 1024);
+    if (file.size > maxBytes) {
+      showNotification(`File exceeds the maximum limit of ${(maxBytes / (1024 * 1024)).toFixed(1)} MB.`, 'error');
+      e.target.value = '';
+      return;
+    }
+    setCertFile(file);
+    setRemoveExistingDoc(false);
+  };
+
+  const handleViewCertificateDocument = async (certId) => {
+    try {
+      const { blob } = await competencyService.fetchOwnCertificateDocument(certId);
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      showNotification(err?.message || 'Unable to open certificate document.', 'error');
+    }
+  };
+
+  // Certification form submission (new or resubmission, with optional file upload)
   const handleAddCertification = async (e) => {
     e.preventDefault();
     if (!certForm.certification_name.trim() || !certForm.issue_date) {
       showNotification('Please provide Certification Name and Issue Date.', 'error');
       return;
     }
+    if (!certForm.certificate_number.trim()) {
+      showNotification('Please provide a Certificate or Credential ID.', 'error');
+      return;
+    }
+    const hasUrl = Boolean(certForm.credential_url.trim());
+    const hasDocAfterEdit = Boolean(certFile) || (Boolean(editingCertId) && editingCertHasDoc && !removeExistingDoc);
+    if (!hasUrl && !hasDocAfterEdit) {
+      showNotification('Provide either a Verification URL or upload a supporting certificate document (PDF/JPG/PNG).', 'error');
+      return;
+    }
 
     setIsSavingCert(true);
+    setCertUploadProgress(0);
     try {
-      await competencyService.addCertification(certForm);
-      showNotification('Certification submitted for administrator verification.', 'success');
-      setIsAddCertOpen(false);
-      setCertForm({
-        certification_name: '',
-        issuing_organization: '',
-        certificate_number: '',
-        credential_url: '',
-        issue_date: '',
-        expiry_date: ''
-      });
+      let payload = certForm;
+      if (certFile || removeExistingDoc) {
+        const fd = new FormData();
+        if (certForm.certification_id) fd.append('certification_id', certForm.certification_id);
+        fd.append('certification_name', certForm.certification_name.trim());
+        fd.append('issuing_organization', certForm.issuing_organization.trim());
+        fd.append('certificate_number', certForm.certificate_number.trim());
+        fd.append('credential_url', certForm.credential_url.trim());
+        fd.append('issue_date', certForm.issue_date);
+        if (certForm.expiry_date) fd.append('expiry_date', certForm.expiry_date);
+        if (certFile) fd.append('document', certFile);
+        if (removeExistingDoc) fd.append('remove_document', 'true');
+        payload = fd;
+      }
+
+      if (editingCertId) {
+        await competencyService.resubmitCertification(editingCertId, payload, (pct) => setCertUploadProgress(pct));
+        showNotification('Certification updated and resubmitted for verification.', 'success');
+      } else {
+        await competencyService.addCertification(payload, (pct) => setCertUploadProgress(pct));
+        showNotification('Certification submitted for administrator verification.', 'success');
+      }
+      resetCertModalState();
       await loadProfileData();
     } catch (err) {
       showNotification(err?.message || err?.data?.error || err?.response?.data?.error || 'Failed to submit certification.', 'error');
     } finally {
       setIsSavingCert(false);
+    }
+  };
+
+  // Skills & Specialisations handlers
+  const handleAddSkill = async (skillId) => {
+    setIsSavingSkills(true);
+    try {
+      const res = await competencyService.addProfileSkill({
+        skill_id: skillId,
+        proficiency_level: selectedProficiency
+      });
+      if (res?.data) {
+        setAgentSkills(res.data.skills || []);
+      }
+      showNotification('Skill added to your profile (marked as Self-Declared).', 'success');
+    } catch (err) {
+      showNotification(err?.message || 'Failed to add skill.', 'error');
+    } finally {
+      setIsSavingSkills(false);
+    }
+  };
+
+  const handleRemoveSkill = async (skillId) => {
+    setIsSavingSkills(true);
+    try {
+      const res = await competencyService.removeProfileSkill(skillId);
+      if (res?.data) {
+        setAgentSkills(res.data.skills || []);
+      }
+      showNotification('Skill removed from your profile.', 'success');
+    } catch (err) {
+      showNotification(err?.message || 'Failed to remove skill.', 'error');
+    } finally {
+      setIsSavingSkills(false);
+    }
+  };
+
+  const handleToggleCategory = (categoryId) => {
+    setSelectedCategoryIds((prev) =>
+      prev.includes(categoryId) ? prev.filter((id) => id !== categoryId) : [...prev, categoryId]
+    );
+  };
+
+  const handleSaveCategories = async () => {
+    setIsSavingCategories(true);
+    try {
+      const res = await competencyService.updateProfileCategories(selectedCategoryIds);
+      if (res?.data) {
+        setSelectedCategoryIds((res.data.categories || []).map(c => c.category_id));
+      }
+      showNotification('Task category specialisations updated.', 'success');
+    } catch (err) {
+      showNotification(err?.message || 'Failed to update specialisations.', 'error');
+    } finally {
+      setIsSavingCategories(false);
     }
   };
 
@@ -850,6 +1045,18 @@ export const ProfilePage = () => {
             >
               Certifications
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('skills')}
+              className={`pb-3 text-sm font-semibold transition-all relative cursor-pointer ${
+                activeTab === 'skills'
+                  ? 'text-white border-b-2 border-indigo-500 shadow-[0_4px_12px_rgba(99,102,241,0.5)]'
+                  : 'text-[#8d97b8] hover:text-white border-b-2 border-transparent'
+              }`}
+            >
+              Skills &amp; Specialisations
+            </button>
           </div>
 
           {/* ================================================================= */}
@@ -1282,7 +1489,7 @@ export const ProfilePage = () => {
 
                 <button 
                   type="button"
-                  onClick={() => setIsAddCertOpen(true)}
+                  onClick={openNewCertModal}
                   className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-[0_0_15px_rgba(59,130,246,0.4)] hover:brightness-110 transition-all flex items-center gap-1.5 shrink-0 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
@@ -1404,8 +1611,8 @@ export const ProfilePage = () => {
                             </p>
                           )}
 
-                          {cert.credential_url && (
-                            <div className="mt-2">
+                          <div className="mt-2 flex items-center gap-3 flex-wrap">
+                            {cert.credential_url && (
                               <a 
                                 href={cert.credential_url} 
                                 target="_blank" 
@@ -1415,8 +1622,26 @@ export const ProfilePage = () => {
                                 <span>Verify Credential Online</span>
                                 <ExternalLink className="w-3 h-3" />
                               </a>
-                            </div>
-                          )}
+                            )}
+
+                            {cert.has_document && (
+                              <button
+                                type="button"
+                                onClick={() => handleViewCertificateDocument(cert.agent_certification_id || cert.agent_cert_id)}
+                                className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400 hover:text-emerald-300 bg-emerald-950/40 border border-emerald-500/30 px-2.5 py-1 rounded-lg cursor-pointer"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>{cert.document_original_name || 'Supporting Document'}</span>
+                                <Eye className="w-3 h-3" />
+                              </button>
+                            )}
+
+                            {cert.reviewed_at && (
+                              <span className="text-[11px] text-slate-400">
+                                Reviewed: {formatDate(cert.reviewed_at)}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="flex sm:flex-col items-end justify-between sm:justify-start gap-2 shrink-0">
@@ -1427,19 +1652,31 @@ export const ProfilePage = () => {
                           )}
 
                           {cert.status !== 'VERIFIED' && (
-                            <button
-                              type="button"
-                              onClick={() => setDeleteDialog({
-                                isOpen: true,
-                                type: 'certification',
-                                id: cert.agent_certification_id || cert.agent_cert_id,
-                                title: cert.certification_name
-                              })}
-                              className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-rose-950/40 transition-colors cursor-pointer"
-                              title="Withdraw/Delete this certification"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openResubmitCertModal(cert)}
+                                className="px-2 py-1 text-[11px] font-semibold text-indigo-300 hover:text-white bg-indigo-950/50 hover:bg-indigo-600/40 border border-indigo-500/30 rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+                                title={cert.status === 'REJECTED' ? 'Correct and resubmit credential' : 'Edit pending submission'}
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>{cert.status === 'REJECTED' ? 'Resubmit' : 'Edit'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => setDeleteDialog({
+                                  isOpen: true,
+                                  type: 'certification',
+                                  id: cert.agent_certification_id || cert.agent_cert_id,
+                                  title: cert.certification_name
+                                })}
+                                className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-rose-950/40 transition-colors cursor-pointer"
+                                title="Withdraw/Delete this certification"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1454,13 +1691,219 @@ export const ProfilePage = () => {
                     </p>
                     <button 
                       type="button"
-                      onClick={() => setIsAddCertOpen(true)}
+                      onClick={openNewCertModal}
                       className="mt-3 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-950/60 text-indigo-300 border border-indigo-500/40 hover:bg-indigo-900/60 cursor-pointer"
                     >
                       + Submit a Certification
                     </button>
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* ================================================================= */}
+          {/* TAB 4: SKILLS & SPECIALISATIONS */}
+          {/* ================================================================= */}
+          {activeTab === 'skills' && (
+            <div className="bg-[#0b1020]/90 border border-[#24335c]/80 rounded-2xl p-6 sm:p-8 shadow-[0_0_30px_rgba(15,23,42,0.8)] backdrop-blur-xl space-y-6">
+              <div className="pb-3 border-b border-[#1b2542]">
+                <h2 className="text-lg font-bold font-sora text-white">Skills &amp; Task Specialisations</h2>
+                <p className="text-xs text-[#8d97b8] mt-0.5">
+                  Select your preferred task categories and declare skills from the standardised VerifyMesh catalogue to improve relevant task discovery.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Self-Declared vs Verified:</strong> Skills added here are <strong>Self-Declared</strong> and help match you with relevant tasks. Mandatory task eligibility continues to require verified certifications, verified work experience, and passed competency assessments.
+                </span>
+              </div>
+
+              {/* Category Specialisations */}
+              <div className="p-5 rounded-xl bg-[#0e162d] border border-[#232f52] space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-indigo-400" />
+                      <span>Task Category Specialisations</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">Choose the operational domains you specialise in.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSaveCategories}
+                    disabled={isSavingCategories}
+                    className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white hover:brightness-110 cursor-pointer disabled:opacity-50 flex items-center gap-1.5 self-start sm:self-auto"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{isSavingCategories ? 'Saving...' : 'Save Specialisations'}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  {availableCategories.map((cat) => {
+                    const isSelected = selectedCategoryIds.includes(cat.category_id);
+                    return (
+                      <button
+                        key={cat.category_id}
+                        type="button"
+                        onClick={() => handleToggleCategory(cat.category_id)}
+                        className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-indigo-950/50 border-indigo-500 text-white shadow-[0_0_12px_rgba(99,102,241,0.25)]'
+                            : 'bg-[#080d1c] border-[#232f52] text-slate-300 hover:border-indigo-500/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-bold">{cat.category_name}</span>
+                          {isSelected && <CheckCircle2 className="w-4 h-4 text-indigo-400 shrink-0" />}
+                        </div>
+                        {cat.description && (
+                          <p className="text-[11px] text-slate-400 mt-1">{cat.description}</p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Current Agent Skills */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-bold text-white">Your Declared Skills ({agentSkills.length})</h3>
+                {agentSkills.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {agentSkills.map((sk) => (
+                      <div
+                        key={sk.skill_id}
+                        className="p-3.5 rounded-xl bg-[#0e162d] border border-[#232f52] flex items-start justify-between gap-3"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-white">{sk.skill_name}</span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+                              {sk.category_name}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">
+                              {sk.proficiency_level}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/50 text-amber-300 border border-amber-500/30">
+                              Self-Declared
+                            </span>
+                            {sk.has_category_certification && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950/50 text-emerald-300 border border-emerald-500/30">
+                                Category Cert Verified
+                              </span>
+                            )}
+                            {sk.has_category_assessment_pass && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-950/50 text-blue-300 border border-blue-500/30">
+                                Category Assessment Passed
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveSkill(sk.skill_id)}
+                          disabled={isSavingSkills}
+                          className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-rose-950/40 cursor-pointer disabled:opacity-50"
+                          title="Remove skill from profile"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-5 rounded-xl border border-dashed border-[#232f52] bg-[#0c1224] text-center text-xs text-slate-400">
+                    No skills added to your profile yet. Browse the catalogue below to add relevant skills.
+                  </div>
+                )}
+              </div>
+
+              {/* Browse Central Skills Catalogue */}
+              <div className="p-5 rounded-xl bg-[#0e162d] border border-[#232f52] space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Browse Skills Catalogue</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">Select a proficiency level and add skills matching your background.</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] font-semibold text-slate-400">Proficiency:</label>
+                    <select
+                      value={selectedProficiency}
+                      onChange={(e) => setSelectedProficiency(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="BEGINNER">Beginner</option>
+                      <option value="INTERMEDIATE">Intermediate</option>
+                      <option value="ADVANCED">Advanced</option>
+                      <option value="EXPERT">Expert</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={skillSearch}
+                      onChange={(e) => setSkillSearch(e.target.value)}
+                      placeholder="Search skills by name or description..."
+                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <select
+                    value={skillCategoryFilter}
+                    onChange={(e) => setSkillCategoryFilter(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="ALL">All Categories</option>
+                    {availableCategories.map((c) => (
+                      <option key={c.category_id} value={String(c.category_id)}>{c.category_name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                  {skillsCatalogue
+                    .filter((s) => {
+                      const matchesCat = skillCategoryFilter === 'ALL' || String(s.category_id) === skillCategoryFilter;
+                      const q = skillSearch.trim().toLowerCase();
+                      const matchesQ = !q || s.skill_name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q);
+                      return matchesCat && matchesQ;
+                    })
+                    .map((s) => {
+                      const alreadyAdded = agentSkills.some((as) => as.skill_id === s.skill_id);
+                      return (
+                        <div
+                          key={s.skill_id}
+                          className="p-3 rounded-xl bg-[#080d1c] border border-[#232f52] flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">{s.skill_name}</p>
+                            <p className="text-[11px] text-slate-400 truncate">{s.category_name}{s.description ? ` — ${s.description}` : ''}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={alreadyAdded || isSavingSkills}
+                            onClick={() => handleAddSkill(s.skill_id)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
+                              alreadyAdded
+                                ? 'bg-emerald-950/40 text-emerald-400 border border-emerald-500/30 cursor-default'
+                                : 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40 hover:bg-indigo-600 hover:text-white'
+                            }`}
+                          >
+                            {alreadyAdded ? 'Added' : '+ Add'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                </div>
               </div>
             </div>
           )}
@@ -1677,11 +2120,13 @@ export const ProfilePage = () => {
             <div className="flex items-center justify-between pb-3 border-b border-[#1b2542]">
               <div className="flex items-center gap-2">
                 <Award className="w-5 h-5 text-indigo-400" />
-                <h3 className="text-lg font-bold font-sora text-white">Add Professional Certification</h3>
+                <h3 className="text-lg font-bold font-sora text-white">
+                  {editingCertId ? 'Resubmit / Update Certification' : 'Add Professional Certification'}
+                </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setIsAddCertOpen(false)}
+                onClick={resetCertModalState}
                 className="text-slate-400 hover:text-white p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1689,6 +2134,34 @@ export const ProfilePage = () => {
             </div>
 
             <form onSubmit={handleAddCertification} className="space-y-4 mt-4 text-xs sm:text-sm">
+              {!editingCertId && certificationCatalogue.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">
+                    Accreditation Catalogue <span className="text-slate-400 font-normal">(Select to satisfy task eligibility)</span>
+                  </label>
+                  <select
+                    value={certForm.certification_id}
+                    onChange={(e) => {
+                      const selectedId = e.target.value;
+                      const match = certificationCatalogue.find((c) => String(c.certification_id) === selectedId);
+                      setCertForm((prev) => ({
+                        ...prev,
+                        certification_id: selectedId,
+                        certification_name: match ? match.certification_name : prev.certification_name
+                      }));
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#080d1c] border border-[#232f52] text-sm text-white focus:outline-none focus:border-[#5a69f0]"
+                  >
+                    <option value="">-- Select from Accreditation Catalogue (or enter custom below) --</option>
+                    {certificationCatalogue.map((c) => (
+                      <option key={c.certification_id} value={String(c.certification_id)}>
+                        {c.certification_name}{c.category_name ? ` (${c.category_name})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
                   Certification Name <span className="text-rose-400">*</span>
@@ -1732,7 +2205,7 @@ export const ProfilePage = () => {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Verification URL
+                    Verification URL <span className="text-slate-400 font-normal">(optional if uploading document)</span>
                   </label>
                   <input 
                     type="url"
@@ -1742,6 +2215,74 @@ export const ProfilePage = () => {
                     placeholder="https://..."
                   />
                 </div>
+              </div>
+
+              {/* Optional Supporting Certificate Document Upload */}
+              <div className="p-3.5 rounded-xl bg-[#080d1c] border border-[#232f52] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Supporting Certificate Document <span className="text-slate-400 font-normal">(Optional)</span>
+                  </label>
+                  <span className="text-[10px] text-slate-400">
+                    PDF, JPG/JPEG, PNG &bull; Max {((uploadPolicy?.max_file_size_bytes || 5242880) / (1024 * 1024)).toFixed(1)} MB
+                  </span>
+                </div>
+
+                {editingCertId && editingCertHasDoc && !removeExistingDoc && !certFile && (
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-200 truncate">Current file: {editingCertDocName}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRemoveExistingDoc(true)}
+                      className="text-[11px] font-semibold text-rose-400 hover:text-rose-300 shrink-0 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+
+                {certFile ? (
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-indigo-950/40 border border-indigo-500/40 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
+                      <span className="text-white truncate">{certFile.name}</span>
+                      <span className="text-slate-400 shrink-0">({(certFile.size / 1024).toFixed(0)} KB)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCertFile(null)}
+                      className="text-[11px] font-semibold text-rose-400 hover:text-rose-300 shrink-0 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <label className="flex items-center justify-center gap-2 p-3 rounded-xl border border-dashed border-[#2b3a67] hover:border-indigo-500 bg-[#0d1428]/60 text-xs text-slate-300 hover:text-white cursor-pointer transition-colors">
+                    <Upload className="w-4 h-4 text-indigo-400" />
+                    <span>{editingCertHasDoc && !removeExistingDoc ? 'Replace document (PDF, JPG, PNG)' : 'Choose certificate file (PDF, JPG, PNG)'}</span>
+                    <input
+                      type="file"
+                      accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                      onChange={handleCertFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                )}
+
+                {isSavingCert && certFile && (
+                  <div className="space-y-1">
+                    <div className="w-full h-1.5 rounded-full bg-[#1b2542] overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-500 transition-all duration-200"
+                        style={{ width: `${certUploadProgress}%` }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-indigo-300 text-right">Uploading document... {certUploadProgress}%</p>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1774,7 +2315,7 @@ export const ProfilePage = () => {
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#1b2542]">
                 <button 
                   type="button" 
-                  onClick={() => setIsAddCertOpen(false)}
+                  onClick={resetCertModalState}
                   className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
                 >
                   Cancel
@@ -1784,7 +2325,7 @@ export const ProfilePage = () => {
                   disabled={isSavingCert}
                   className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-[0_0_15px_rgba(59,130,246,0.5)] cursor-pointer disabled:opacity-50"
                 >
-                  {isSavingCert ? 'Submitting...' : 'Submit Certification'}
+                  {isSavingCert ? 'Submitting...' : editingCertId ? 'Resubmit Certification' : 'Submit Certification'}
                 </button>
               </div>
             </form>

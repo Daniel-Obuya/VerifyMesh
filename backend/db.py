@@ -1672,12 +1672,34 @@ def get_agent_tasks_with_eligibility(user_id):
 
             # 4. Agent's active certifications
             cursor.execute("""
-                SELECT ac.certification_id, c.certification_name, ac.status, ac.expiry_date
+                SELECT ac.certification_id, c.certification_name, c.category_id, ac.status, ac.expiry_date
                 FROM agent_certifications ac
                 JOIN certifications c ON ac.certification_id = c.certification_id
                 WHERE ac.agent_id = %s AND ac.status IN ('ACTIVE', 'VERIFIED') AND (ac.expiry_date IS NULL OR ac.expiry_date >= CURDATE())
             """, (agent_id,))
-            active_certs = {r["certification_id"]: r["certification_name"] for r in cursor.fetchall()}
+            cert_rows_active = cursor.fetchall()
+            active_certs = {r["certification_id"]: r["certification_name"] for r in cert_rows_active}
+            verified_cert_cat_ids = {r["category_id"] for r in cert_rows_active if r.get("category_id") is not None}
+
+            # 4b. Agent's declared skills & category specialisations (advisory matching only)
+            cursor.execute("SELECT category_id FROM agent_categories WHERE agent_id = %s", (agent_id,))
+            agent_category_ids = {r["category_id"] for r in cursor.fetchall()}
+
+            cursor.execute("""
+                SELECT s.skill_name
+                FROM agent_skills ags
+                JOIN skills s ON ags.skill_id = s.skill_id
+                WHERE ags.agent_id = %s
+            """, (agent_id,))
+            agent_skill_names_lower = {str(r["skill_name"]).strip().lower() for r in cursor.fetchall() if r.get("skill_name")}
+
+            cursor.execute("""
+                SELECT DISTINCT top.category_id
+                FROM agent_topic_results atr
+                JOIN assessment_topics top ON atr.topic_id = top.topic_id
+                WHERE atr.agent_id = %s AND atr.passed = 1
+            """, (agent_id,))
+            passed_topic_cat_ids = {r["category_id"] for r in cursor.fetchall() if r.get("category_id") is not None}
 
             # Check if agent has pending certifications
             cursor.execute("""
@@ -1986,6 +2008,11 @@ def get_agent_tasks_with_eligibility(user_id):
                     state = "Assigned"
                 elif app_status in ("Application Submitted", "Under Review", "Shortlisted", "Rejected", "Withdrawn"):
                     state = app_status
+                elif t.get("application_deadline") and (
+                    (datetime.strptime(str(t["application_deadline"]).split("T")[0], "%Y-%m-%d").date() if isinstance(t["application_deadline"], str) else t["application_deadline"]) < datetime.now().date()
+                ):
+                    state = "Deadline Passed"
+                    blocking_reason = f"Application deadline ({str(t['application_deadline']).split('T')[0]}) has passed."
                 elif not has_cert:
                     missing_label = ", ".join(missing_cert_names) if missing_cert_names else (req_cert_name or "Required certification")
                     if cert_pending:
@@ -2034,8 +2061,24 @@ def get_agent_tasks_with_eligibility(user_id):
                 else:
                     payout_str = f"{curr} 2,500 / hr"
 
+                from backend.skills_and_docs import get_task_skills_map, compute_rule_based_task_match
+                task_skills_list = get_task_skills_map(cursor, [t_id]).get(t_id, [])
+                skill_names_for_match = [s["skill_name"] for s in task_skills_list] if task_skills_list else (
+                    [s.strip() for s in str(t.get("required_skills") or "").split(",") if s.strip()]
+                )
+                relevance_match = compute_rule_based_task_match(
+                    agent_category_ids,
+                    agent_skill_names_lower,
+                    verified_cert_cat_ids,
+                    passed_topic_cat_ids,
+                    t.get("category_id"),
+                    t.get("category_name"),
+                    skill_names_for_match,
+                )
+
                 result.append({
                     "task_id": t_id,
+                    "category_id": t.get("category_id"),
                     "title": t["task_name"],
                     "category": t["category_name"],
                     "description": t["description"],
@@ -2043,6 +2086,8 @@ def get_agent_tasks_with_eligibility(user_id):
                     "location": t.get("location"),
                     "deliverables": t.get("deliverables"),
                     "required_skills": t.get("required_skills"),
+                    "task_skills": task_skills_list,
+                    "relevance_match": relevance_match,
                     "payment_type": pay_type,
                     "currency": curr,
                     "hourly_rate_min": float(h_min) if h_min is not None else None,
@@ -2252,7 +2297,7 @@ def find_user_by_credential(identifier):
         with conn.cursor() as cursor:
             clean_id = identifier.strip().lower()
             sql = """
-                SELECT user_id as id, email, email as username, password_hash, full_name, role, is_active 
+                SELECT user_id as id, email, email as username, password_hash, auth_provider, full_name, role, is_active 
                 FROM users 
                 WHERE email = %s 
                    OR (email = 'robert.otieno@verifymesh.io' AND %s IN ('admin@verifymesh.io', 'admin@verifymesh.com'))
@@ -2318,6 +2363,9 @@ def verify_credentials(identifier, password):
 
     if not user.get("is_active", True):
         return None, "This account is inactive. Please contact your administrator."
+
+    if not user.get("password_hash"):
+        return None, "This account uses Google Sign-In. Please click 'Continue with Google' or use Forgot Password to set a password."
 
     if not check_password_hash(user["password_hash"], password):
         return None, "Invalid email/username or password."
@@ -2395,12 +2443,15 @@ def find_or_create_google_user(email, full_name):
     try:
         with conn.cursor() as cursor:
             email_lower = email.lower()
-            sql_check = "SELECT user_id as id, email, email as username, full_name, role, is_active FROM users WHERE email = %s LIMIT 1"
+            sql_check = "SELECT user_id as id, email, email as username, full_name, role, is_active, auth_provider FROM users WHERE email = %s LIMIT 1"
             cursor.execute(sql_check, (email_lower,))
             user = cursor.fetchone()
             if user:
                 if not user.get("is_active", True):
                     return None, "This account is inactive. Please contact your administrator."
+                if user.get("auth_provider") == "LOCAL":
+                    cursor.execute("UPDATE users SET auth_provider = 'BOTH' WHERE user_id = %s", (user["id"],))
+                    conn.commit()
                 canonical_role = normalize_role(user["role"])
                 return {
                     "id": user["id"],
@@ -2415,13 +2466,12 @@ def find_or_create_google_user(email, full_name):
         )
                 }, None
 
-            # Provision new Google user in MySQL
-            dummy_hash = generate_password_hash(os.urandom(24).hex())
+            # Provision new Google user in MySQL with auth_provider='GOOGLE' and NULL password_hash
             sql_user = """
-                INSERT INTO users (email, password_hash, full_name, role, is_active, email_verified)
-                VALUES (%s, %s, %s, 'AGENT', TRUE, TRUE)
+                INSERT INTO users (email, password_hash, auth_provider, full_name, role, is_active, email_verified)
+                VALUES (%s, NULL, 'GOOGLE', %s, 'AGENT', TRUE, TRUE)
             """
-            cursor.execute(sql_user, (email_lower, dummy_hash, full_name))
+            cursor.execute(sql_user, (email_lower, full_name))
             user_id = cursor.lastrowid
 
             sql_agent = """
@@ -2698,7 +2748,9 @@ def get_admin_tasks():
                     tr.minimum_skill_score,
                     tr.exam_required,
                     (SELECT COUNT(*) FROM eligibility_evaluations ee WHERE ee.task_id = t.task_id) AS evaluation_count,
-                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id) AS application_count
+                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id) AS application_count,
+                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id AND ta.status NOT IN ('Withdrawn', 'Rejected')) AS active_application_count,
+                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id AND ta.status = 'Assigned') AS assigned_count
                 FROM tasks t
                 JOIN categories c ON t.category_id = c.category_id
                 LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
@@ -2707,7 +2759,57 @@ def get_admin_tasks():
                 LEFT JOIN exams e ON t.exam_id = e.exam_id
                 ORDER BY t.task_id DESC
             """)
-            return [serialize_sql_row(r) for r in cursor.fetchall()]
+            raw_tasks = cursor.fetchall()
+
+            # Bulk load task_certifications and task_assessment_topics to avoid N+1 queries
+            certs_by_task = {}
+            topics_by_task = {}
+            if raw_tasks:
+                cursor.execute("""
+                    SELECT tc.task_id, c.certification_id, c.certification_name
+                    FROM task_certifications tc
+                    JOIN certifications c ON tc.certification_id = c.certification_id
+                    ORDER BY c.certification_name ASC
+                """)
+                for cr in cursor.fetchall():
+                    certs_by_task.setdefault(cr["task_id"], []).append(serialize_sql_row(cr))
+
+                cursor.execute("""
+                    SELECT tat.task_id, tat.topic_id, tat.is_mandatory, top.topic_name, top.passing_score
+                    FROM task_assessment_topics tat
+                    JOIN assessment_topics top ON tat.topic_id = top.topic_id
+                    WHERE top.status = 'ACTIVE'
+                    ORDER BY tat.topic_id ASC
+                """)
+                for tr_row in cursor.fetchall():
+                    topics_by_task.setdefault(tr_row["task_id"], []).append(serialize_sql_row(tr_row))
+
+            tasks = []
+            for r in raw_tasks:
+                item = serialize_sql_row(r)
+                tid = item["task_id"]
+                pos = int(item.get("positions_count") or 1)
+                assigned = int(item.get("assigned_count") or 0)
+                item["positions_count"] = pos
+                item["assigned_count"] = assigned
+                item["remaining_positions"] = max(0, pos - assigned)
+                item["staffing_status"] = f"{assigned}/{pos} Assigned"
+                item["active_application_count"] = int(item.get("active_application_count") or 0)
+                item["required_certifications"] = certs_by_task.get(tid, [])
+                if not item["required_certifications"] and item.get("certification_name"):
+                    item["required_certifications"] = [{
+                        "certification_id": item.get("required_certification_id"),
+                        "certification_name": item.get("certification_name"),
+                    }]
+                item["required_topics"] = topics_by_task.get(tid, [])
+                tasks.append(item)
+
+            if tasks:
+                from backend.skills_and_docs import get_task_skills_map
+                skills_map = get_task_skills_map(cursor, [t["task_id"] for t in tasks])
+                for t in tasks:
+                    t["task_skills"] = skills_map.get(t["task_id"], [])
+            return tasks
     except Exception as e:
         logger.error(f"Error fetching admin tasks: {e}")
         return []
@@ -2729,7 +2831,13 @@ def get_task_metadata():
             cursor.execute("SELECT certification_id, category_id, certification_name, description, validity_period_months FROM certifications ORDER BY certification_name ASC")
             certifications = [serialize_sql_row(r) for r in cursor.fetchall()]
 
-            cursor.execute("SELECT skill_id, category_id, skill_name, description FROM skills ORDER BY skill_name ASC")
+            cursor.execute("""
+                SELECT s.skill_id, s.category_id, c.category_name, s.skill_name, s.description
+                FROM skills s
+                JOIN categories c ON s.category_id = c.category_id
+                WHERE s.is_active = 1
+                ORDER BY c.category_name ASC, s.skill_name ASC
+            """)
             skills = [serialize_sql_row(r) for r in cursor.fetchall()]
 
             cursor.execute("""
@@ -2883,6 +2991,19 @@ def get_admin_task_detail(task_id):
                 task_data["required_topic_ids"] = []
                 task_data["topics"] = []
 
+            try:
+                from backend.skills_and_docs import get_task_skills_map
+                skills_map = get_task_skills_map(cursor, [task_id])
+                t_skills = skills_map.get(task_id, [])
+                task_data["task_skills"] = t_skills
+                task_data["required_skill_ids"] = [s["skill_id"] for s in t_skills]
+                task_data["mandatory_skill_ids"] = [s["skill_id"] for s in t_skills if s.get("is_mandatory")]
+            except Exception as e:
+                logger.warning(f"Could not load task_skills for detail: {e}")
+                task_data["task_skills"] = []
+                task_data["required_skill_ids"] = []
+                task_data["mandatory_skill_ids"] = []
+
             return task_data
     except Exception as e:
         logger.error(f"Error fetching task {task_id} detail: {e}")
@@ -2926,8 +3047,8 @@ def _validate_task_payload(task_data, cursor=None):
 
     # Status
     status = (task_data.get("status") or "DRAFT").upper().strip()
-    if status not in ("DRAFT", "ACTIVE", "INACTIVE", "COMPLETED"):
-        raise ValueError("Invalid task status. Must be DRAFT, ACTIVE, INACTIVE, or COMPLETED.")
+    if status not in ("DRAFT", "ACTIVE", "IN_PROGRESS", "CANCELLED"):
+        raise ValueError("Invalid task status. Must be DRAFT, ACTIVE, IN_PROGRESS, or CANCELLED.")
 
     is_publish = (status == "ACTIVE")
 
@@ -3018,12 +3139,17 @@ def _validate_task_payload(task_data, cursor=None):
                 except:
                     pass
 
-    # Positions count
+    # Positions count: strictly positive whole number
     raw_positions = task_data.get("positions_count") if task_data.get("positions_count") is not None else task_data.get("positions_available", 1)
+    if isinstance(raw_positions, bool):
+        raise ValueError("Available positions must be a positive whole number.")
     try:
-        positions_count = max(1, int(raw_positions or 1))
+        pos_float = float(raw_positions)
+        if not pos_float.is_integer() or int(pos_float) < 1:
+            raise ValueError("Available positions must be a positive whole number (at least 1).")
+        positions_count = int(pos_float)
     except (ValueError, TypeError):
-        positions_count = 1
+        raise ValueError("Available positions must be a positive whole number (at least 1).")
 
     # Application deadline
     raw_deadline = task_data.get("application_deadline")
@@ -3272,6 +3398,17 @@ def create_task_with_requirements(task_data, admin_user_id=None):
                 cursor, task_id, validated["exam_id"], validated["exam_required"], validated["category_id"], validated["required_topic_ids"]
             )
 
+            # Synchronize task skills catalogue tags
+            from backend.skills_and_docs import sync_task_skills
+            sync_task_skills(
+                cursor,
+                task_id,
+                skill_ids=task_data.get("required_skill_ids"),
+                mandatory_skill_ids=task_data.get("mandatory_skill_ids"),
+                required_skills_text=validated["required_skills"],
+                actor_user_id=admin_user_id,
+            )
+
             # Audit log
             cursor.execute("""
                 INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
@@ -3315,6 +3452,19 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
                 raise ValueError(f"Task with ID {task_id} not found.")
 
             validated = _validate_task_payload(task_data, cursor=cursor)
+
+            if existing["status"] == "IN_PROGRESS":
+                cursor.execute(
+                    "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned'",
+                    (task_id,),
+                )
+                assigned_cnt = int((cursor.fetchone() or {}).get("cnt") or 0)
+                if validated["positions_count"] < assigned_cnt:
+                    raise ValueError(
+                        f"Cannot reduce positions_count below currently assigned agents ({assigned_cnt})."
+                    )
+                if validated["status"] in ("ACTIVE", "IN_PROGRESS"):
+                    validated["status"] = "ACTIVE" if validated["positions_count"] > assigned_cnt else "IN_PROGRESS"
 
             cursor.execute("""
                 UPDATE tasks
@@ -3370,6 +3520,17 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
                 cursor, task_id, validated["exam_id"], validated["exam_required"], validated["category_id"], validated["required_topic_ids"]
             )
 
+            # Synchronize task skills catalogue tags
+            from backend.skills_and_docs import sync_task_skills
+            sync_task_skills(
+                cursor,
+                task_id,
+                skill_ids=task_data.get("required_skill_ids"),
+                mandatory_skill_ids=task_data.get("mandatory_skill_ids"),
+                required_skills_text=validated["required_skills"],
+                actor_user_id=admin_user_id,
+            )
+
             cursor.execute("""
                 INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
                 VALUES (%s, 'TASK_UPDATED', 'tasks', %s, %s, NOW())
@@ -3392,9 +3553,9 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
 
 
 def set_task_status(task_id, status, admin_user_id=None):
-    """Toggle or update status of a task (e.g. ACTIVE, INACTIVE, DRAFT, COMPLETED)."""
-    if status not in ("DRAFT", "ACTIVE", "INACTIVE", "COMPLETED"):
-        raise ValueError(f"Invalid status: {status}")
+    """Toggle or update status of a task (DRAFT, ACTIVE, IN_PROGRESS, CANCELLED)."""
+    if status not in ("DRAFT", "ACTIVE", "IN_PROGRESS", "CANCELLED"):
+        raise ValueError(f"Invalid status: {status}. Allowed statuses: DRAFT, ACTIVE, IN_PROGRESS, CANCELLED.")
 
     conn = get_mysql_connection()
     if not conn:
@@ -3406,6 +3567,17 @@ def set_task_status(task_id, status, admin_user_id=None):
             task = cursor.fetchone()
             if not task:
                 raise ValueError(f"Task {task_id} not found.")
+
+            if task["status"] == "IN_PROGRESS":
+                raise ValueError("Cannot permanently delete an IN_PROGRESS task with assigned agents. Cancel it instead to preserve history.")
+
+            cursor.execute("SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s", (task_id,))
+            if int((cursor.fetchone() or {}).get("cnt") or 0) > 0:
+                raise ValueError("Cannot permanently delete a task with existing applications. Cancel the task instead to preserve history.")
+
+            cursor.execute("SELECT COUNT(*) AS cnt FROM eligibility_evaluations WHERE task_id = %s", (task_id,))
+            if int((cursor.fetchone() or {}).get("cnt") or 0) > 0:
+                raise ValueError("Cannot permanently delete a task with eligibility evaluation history. Cancel the task instead to preserve records.")
 
             cursor.execute("UPDATE tasks SET status = %s, updated_at = NOW() WHERE task_id = %s", (status, task_id))
 
@@ -3446,6 +3618,17 @@ def delete_task(task_id, admin_user_id=None):
             task = cursor.fetchone()
             if not task:
                 raise ValueError(f"Task {task_id} not found.")
+
+            if task["status"] == "IN_PROGRESS":
+                raise ValueError("Cannot permanently delete an IN_PROGRESS task with assigned agents. Cancel it instead to preserve history.")
+
+            cursor.execute("SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s", (task_id,))
+            if int((cursor.fetchone() or {}).get("cnt") or 0) > 0:
+                raise ValueError("Cannot permanently delete a task with existing applications. Cancel the task instead to preserve history.")
+
+            cursor.execute("SELECT COUNT(*) AS cnt FROM eligibility_evaluations WHERE task_id = %s", (task_id,))
+            if int((cursor.fetchone() or {}).get("cnt") or 0) > 0:
+                raise ValueError("Cannot permanently delete a task with eligibility evaluation history. Cancel the task instead to preserve records.")
 
             # 1. Nullify references in assessment_attempts
             cursor.execute("UPDATE assessment_attempts SET task_id = NULL WHERE task_id = %s", (task_id,))
@@ -3796,7 +3979,16 @@ def get_task_applicants(task_id):
                     ta.status,
                     ta.applied_at,
                     ta.updated_at,
+                    ta.assigned_at,
+                    ta.assigned_by,
+                    u_assign.full_name AS assigned_by_name,
                     ta.notes,
+                    ta.live_check_status,
+                    ta.live_check_scheduled_at,
+                    ta.live_check_meeting_url,
+                    ta.live_check_notes,
+                    ta.live_check_verified_by,
+                    ta.live_check_completed_at,
                     u.user_id,
                     u.full_name,
                     u.email,
@@ -3806,6 +3998,7 @@ def get_task_applicants(task_id):
                 FROM task_applications ta
                 JOIN agents a ON ta.agent_id = a.agent_id
                 JOIN users u ON a.user_id = u.user_id
+                LEFT JOIN users u_assign ON ta.assigned_by = u_assign.user_id
                 WHERE ta.task_id = %s
                 ORDER BY ta.applied_at DESC
             """, (task_id,))
@@ -4072,9 +4265,24 @@ def get_task_applicants(task_id):
                     "status": app["status"],
                     "applied_at": app["applied_at"].isoformat() if hasattr(app["applied_at"], "isoformat") else str(app["applied_at"]),
                     "updated_at": app["updated_at"].isoformat() if hasattr(app["updated_at"], "isoformat") else str(app["updated_at"]),
+                    "assigned_at": app["assigned_at"].isoformat() if app.get("assigned_at") and hasattr(app["assigned_at"], "isoformat") else app.get("assigned_at"),
+                    "assigned_by": app.get("assigned_by"),
+                    "assigned_by_name": app.get("assigned_by_name"),
                     "notes": app["notes"],
+                    "live_check_status": app.get("live_check_status") or "NOT_REQUESTED",
+                    "live_check_scheduled_at": app["live_check_scheduled_at"].isoformat() if app.get("live_check_scheduled_at") and hasattr(app["live_check_scheduled_at"], "isoformat") else app.get("live_check_scheduled_at"),
+                    "live_check_meeting_url": app.get("live_check_meeting_url"),
+                    "live_check_notes": app.get("live_check_notes"),
+                    "live_check_verified_by": app.get("live_check_verified_by"),
+                    "live_check_completed_at": app["live_check_completed_at"].isoformat() if app.get("live_check_completed_at") and hasattr(app["live_check_completed_at"], "isoformat") else app.get("live_check_completed_at"),
                     "experience_months": agent_exp,
                     "certifications": [serialize_sql_row(c) for c in certs],
+                    "declared_skills": (
+                        lambda _sc: _sc.get("skills", [])
+                    )(__import__("backend.skills_and_docs", fromlist=["get_agent_skills_and_categories"]).get_agent_skills_and_categories(agent_id=agent_id)),
+                    "specialisations": (
+                        lambda _sc: _sc.get("categories", [])
+                    )(__import__("backend.skills_and_docs", fromlist=["get_agent_skills_and_categories"]).get_agent_skills_and_categories(agent_id=agent_id)),
                     "predicted_competency": pred_comp if pred else "Unassessed",
                     "confidence": float(pred["confidence"]) if pred and pred.get("confidence") is not None else None,
                     "latest_score": latest_score,
@@ -4216,12 +4424,167 @@ def update_task_application_status(application_id, status, notes=None, admin_use
         conn.close()
 
 
+def schedule_application_live_check(application_id, scheduled_at, meeting_url, notes=None, admin_user_id=None):
+    """
+    Schedule an optional Post-Shortlist Live Verification check for a task application.
+    Promotes 'Application Submitted' or 'Under Review' applications to 'Shortlisted'.
+    """
+    if not scheduled_at or not str(scheduled_at).strip():
+        raise ValueError("Scheduled date and time is required.")
+    cleaned_url = (meeting_url or "").strip()
+    if not (cleaned_url.startswith("https://") or cleaned_url.startswith("http://")):
+        raise ValueError("A valid meeting URL starting with http:// or https:// is required.")
+
+    # Normalize HTML datetime-local format ('YYYY-MM-DDTHH:MM') to MySQL DATETIME ('YYYY-MM-DD HH:MM:SS')
+    sched_str = str(scheduled_at).strip().replace("T", " ")
+    if len(sched_str) == 16:
+        sched_str = f"{sched_str}:00"
+
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT application_id, task_id, agent_id, status FROM task_applications WHERE application_id = %s FOR UPDATE",
+                (application_id,),
+            )
+            app = cursor.fetchone()
+            if not app:
+                raise ValueError(f"Application {application_id} not found.")
+            if app["status"] in ("Assigned", "Rejected", "Withdrawn"):
+                raise ValueError(f"Cannot schedule live check for application in terminal status '{app['status']}'.")
+
+            new_status = "Shortlisted" if app["status"] in ("Application Submitted", "Under Review") else app["status"]
+            cursor.execute(
+                """
+                UPDATE task_applications
+                SET status = %s,
+                    live_check_status = 'SCHEDULED',
+                    live_check_scheduled_at = %s,
+                    live_check_meeting_url = %s,
+                    live_check_notes = %s,
+                    updated_at = NOW()
+                WHERE application_id = %s
+                """,
+                (new_status, sched_str, cleaned_url, notes, application_id),
+            )
+            cursor.execute(
+                """
+                INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+                VALUES (%s, 'LIVE_VERIFICATION_SCHEDULED', 'task_applications', %s, %s, NOW())
+                """,
+                (
+                    admin_user_id or 1,
+                    application_id,
+                    json.dumps({
+                        "application_id": application_id,
+                        "task_id": app["task_id"],
+                        "agent_id": app["agent_id"],
+                        "previous_status": app["status"],
+                        "new_status": new_status,
+                        "live_check_scheduled_at": sched_str,
+                        "live_check_meeting_url": cleaned_url,
+                        "notes": notes,
+                    }),
+                ),
+            )
+
+        conn.commit()
+        return {
+            "application_id": application_id,
+            "status": new_status,
+            "live_check_status": "SCHEDULED",
+            "live_check_scheduled_at": sched_str,
+            "live_check_meeting_url": cleaned_url,
+            "live_check_notes": notes,
+        }
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error scheduling live verification for application {application_id}: {e}")
+        raise
+    finally:
+        conn.close()
+
+
+def complete_application_live_check(application_id, outcome, notes=None, admin_user_id=None):
+    """
+    Record the outcome ('PASSED' or 'FAILED') of a Post-Shortlist Live Verification check.
+    If 'FAILED', automatically transitions application status to 'Rejected'.
+    """
+    if outcome not in ("PASSED", "FAILED"):
+        raise ValueError("Outcome must be 'PASSED' or 'FAILED'.")
+
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT application_id, task_id, agent_id, status, live_check_status FROM task_applications WHERE application_id = %s FOR UPDATE",
+                (application_id,),
+            )
+            app = cursor.fetchone()
+            if not app:
+                raise ValueError(f"Application {application_id} not found.")
+            if app["status"] in ("Assigned", "Rejected", "Withdrawn"):
+                raise ValueError(f"Cannot record live check for application in terminal status '{app['status']}'.")
+
+            new_status = "Rejected" if outcome == "FAILED" else app["status"]
+            cursor.execute(
+                """
+                UPDATE task_applications
+                SET status = %s,
+                    live_check_status = %s,
+                    live_check_notes = COALESCE(%s, live_check_notes),
+                    live_check_verified_by = %s,
+                    live_check_completed_at = NOW(),
+                    updated_at = NOW()
+                WHERE application_id = %s
+                """,
+                (new_status, outcome, notes, admin_user_id, application_id),
+            )
+            cursor.execute(
+                """
+                INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+                VALUES (%s, 'LIVE_VERIFICATION_COMPLETED', 'task_applications', %s, %s, NOW())
+                """,
+                (
+                    admin_user_id or 1,
+                    application_id,
+                    json.dumps({
+                        "application_id": application_id,
+                        "task_id": app["task_id"],
+                        "agent_id": app["agent_id"],
+                        "outcome": outcome,
+                        "new_status": new_status,
+                        "notes": notes,
+                    }),
+                ),
+            )
+
+        conn.commit()
+        return {
+            "application_id": application_id,
+            "status": new_status,
+            "live_check_status": outcome,
+            "live_check_notes": notes,
+        }
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error completing live verification for application {application_id}: {e}")
+        raise
+    finally:
+        conn.close()
+
+
 def assign_task_application(application_id, admin_user_id, override_reason=None):
     """
-    Assign an application to a task.
-    Authoritatively re-evaluates all server-side prerequisites.
-    Updates application status to 'Assigned' and task status to 'COMPLETED'.
-    Inserts audit log event 'TASK_APPLICATION_ASSIGNED' with model version, score, and override reason.
+    Assign an eligible applicant to a task using transactional row locking.
+    Respects tasks.positions_count:
+      - Keeps task ACTIVE while remaining positions > 0.
+      - Transitions task to IN_PROGRESS once all required positions are filled.
+      - Never marks a task COMPLETED upon assignment.
     """
     conn = get_mysql_connection()
     if not conn:
@@ -4237,19 +4600,40 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                 JOIN agents a ON ta.agent_id = a.agent_id
                 JOIN users u ON a.user_id = u.user_id
                 WHERE ta.application_id = %s
+                FOR UPDATE
             """, (application_id,))
             app_row = cursor.fetchone()
             if not app_row:
                 raise ValueError(f"Application {application_id} not found.")
 
-            if app_row["task_status"] != "ACTIVE":
-                raise ValueError(f"Cannot assign task: Task is currently in '{app_row['task_status']}' status.")
+            task_id = app_row["task_id"]
+            agent_id = app_row["agent_id"]
+
+            # Lock the parent task row to serialize concurrent assignments
+            cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+            task_lock = cursor.fetchone()
+            if not task_lock:
+                raise ValueError(f"Task {task_id} not found.")
+
+            current_task_status = task_lock["status"]
+            positions_count = max(1, int(task_lock["positions_count"] or 1))
+
+            if current_task_status != "ACTIVE":
+                raise ValueError(f"Cannot assign task: Task is currently in '{current_task_status}' status.")
+
+            if app_row["app_status"] == "Assigned":
+                raise ValueError("Duplicate assignment blocked: Applicant is already assigned to this task.")
 
             if app_row["app_status"] not in ("Application Submitted", "Under Review", "Shortlisted"):
                 raise ValueError(f"Cannot assign: application is '{app_row['app_status']}' and is not assignable.")
 
-            task_id = app_row["task_id"]
-            agent_id = app_row["agent_id"]
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned' FOR UPDATE",
+                (task_id,),
+            )
+            current_assigned = int((cursor.fetchone() or {}).get("cnt") or 0)
+            if current_assigned >= positions_count:
+                raise ValueError(f"Cannot assign task: All {positions_count} required position(s) are already filled.")
 
             cursor.execute("""
                 SELECT minimum_competency, required_certification_id, minimum_experience_months, exam_required
@@ -4273,9 +4657,7 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                     raise ValueError(f"Cannot assign task: Applicant has {agent_exp} months experience; task requires {min_exp} months.")
 
                 if bool(req["exam_required"]):
-                    cursor.execute("""
-                        SELECT t.exam_id FROM tasks t WHERE t.task_id = %s
-                    """, (task_id,))
+                    cursor.execute("SELECT exam_id FROM tasks WHERE task_id = %s", (task_id,))
                     t_exam = cursor.fetchone()
                     exam_id = t_exam["exam_id"] if t_exam else None
                     passed_assessment = False
@@ -4301,17 +4683,24 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
 
             cursor.execute("""
                 UPDATE task_applications
-                SET status = 'Assigned', updated_at = NOW()
+                SET status = 'Assigned',
+                    assigned_at = NOW(),
+                    assigned_by = %s,
+                    updated_at = NOW()
                 WHERE application_id = %s
-            """, (application_id,))
+            """, (admin_user_id, application_id))
 
-            cursor.execute("""
-                UPDATE tasks
-                SET status = 'COMPLETED', updated_at = NOW()
-                WHERE task_id = %s
-            """, (task_id,))
+            new_assigned_count = current_assigned + 1
+            remaining_positions = max(0, positions_count - new_assigned_count)
+            new_task_status = "IN_PROGRESS" if new_assigned_count >= positions_count else "ACTIVE"
 
-            # Retrieve applicant's suitability record if available for audit trail
+            if new_task_status != current_task_status:
+                cursor.execute("""
+                    UPDATE tasks
+                    SET status = %s, updated_at = NOW()
+                    WHERE task_id = %s
+                """, (new_task_status, task_id))
+
             suitability_score = None
             model_ver = "3.0.0"
             advisory_tau = 0.60
@@ -4337,6 +4726,10 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                 "assigned_agent_id": agent_id,
                 "assigned_agent_name": app_row["full_name"],
                 "status": "Assigned",
+                "task_status": new_task_status,
+                "assigned_count": new_assigned_count,
+                "positions_count": positions_count,
+                "remaining_positions": remaining_positions,
                 "model_version": model_ver,
                 "prediction_score": suitability_score,
                 "advisory_threshold": advisory_tau,
@@ -4350,11 +4743,176 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
             "task_id": task_id,
             "agent_id": agent_id,
             "status": "Assigned",
-            "task_status": "COMPLETED"
+            "task_status": new_task_status,
+            "assigned_count": new_assigned_count,
+            "positions_count": positions_count,
+            "remaining_positions": remaining_positions,
         }
     except Exception as e:
         conn.rollback()
         logger.error(f"Error assigning task application {application_id}: {e}")
+        raise
+    finally:
+        conn.close()
+
+
+def unassign_task_application(application_id, admin_user_id, reason=None):
+    """
+    Cancel an assignment for a task application (e.g. for authorised reassignment).
+    Transitions application back to 'Shortlisted', clears assigned_at/assigned_by,
+    and reopens an IN_PROGRESS task to ACTIVE if positions become available.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status AS app_status,
+                       t.status AS task_status, t.positions_count
+                FROM task_applications ta
+                JOIN tasks t ON ta.task_id = t.task_id
+                WHERE ta.application_id = %s
+                FOR UPDATE
+            """, (application_id,))
+            app_row = cursor.fetchone()
+            if not app_row:
+                raise ValueError(f"Application {application_id} not found.")
+            if app_row["app_status"] != "Assigned":
+                raise ValueError(f"Application {application_id} is not currently assigned.")
+
+            task_id = app_row["task_id"]
+            cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+            task_row = cursor.fetchone()
+            positions_count = max(1, int((task_row or {}).get("positions_count") or 1))
+
+            cursor.execute("""
+                UPDATE task_applications
+                SET status = 'Shortlisted',
+                    assigned_at = NULL,
+                    assigned_by = NULL,
+                    updated_at = NOW()
+                WHERE application_id = %s
+            """, (application_id,))
+
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned'",
+                (task_id,),
+            )
+            assigned_count = int((cursor.fetchone() or {}).get("cnt") or 0)
+            new_task_status = task_row["status"]
+            if task_row["status"] == "IN_PROGRESS" and assigned_count < positions_count:
+                new_task_status = "ACTIVE"
+                cursor.execute("UPDATE tasks SET status = 'ACTIVE', updated_at = NOW() WHERE task_id = %s", (task_id,))
+
+            cursor.execute("""
+                INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+                VALUES (%s, 'TASK_ASSIGNMENT_CANCELLED', 'task_applications', %s, %s, NOW())
+            """, (admin_user_id, application_id, json.dumps({
+                "application_id": application_id,
+                "task_id": task_id,
+                "agent_id": app_row["agent_id"],
+                "new_application_status": "Shortlisted",
+                "new_task_status": new_task_status,
+                "assigned_count": assigned_count,
+                "positions_count": positions_count,
+                "reason": reason,
+            })))
+
+        conn.commit()
+        return {
+            "application_id": application_id,
+            "task_id": task_id,
+            "status": "Shortlisted",
+            "task_status": new_task_status,
+            "assigned_count": assigned_count,
+            "positions_count": positions_count,
+            "remaining_positions": max(0, positions_count - assigned_count),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def withdraw_agent_application(user_id, application_id):
+    """
+    Allow an agent to withdraw their own application.
+    If the application was Assigned and the task was IN_PROGRESS, reopens the task to ACTIVE.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT agent_id FROM agents WHERE user_id = %s LIMIT 1", (user_id,))
+            agent_row = cursor.fetchone()
+            if not agent_row:
+                raise ValueError("Agent profile not found.")
+            agent_id = agent_row["agent_id"]
+
+            cursor.execute("""
+                SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status AS app_status
+                FROM task_applications ta
+                WHERE ta.application_id = %s
+                FOR UPDATE
+            """, (application_id,))
+            app_row = cursor.fetchone()
+            if not app_row:
+                raise ValueError("Application not found.")
+            if int(app_row["agent_id"]) != int(agent_id):
+                raise PermissionError("Unauthorized: you can only withdraw your own applications.")
+            if app_row["app_status"] in ("Rejected", "Withdrawn"):
+                raise ValueError(f"Application is already '{app_row['app_status']}'.")
+
+            task_id = app_row["task_id"]
+            cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+            task_row = cursor.fetchone()
+            positions_count = max(1, int((task_row or {}).get("positions_count") or 1))
+
+            cursor.execute("""
+                UPDATE task_applications
+                SET status = 'Withdrawn',
+                    assigned_at = NULL,
+                    assigned_by = NULL,
+                    updated_at = NOW()
+                WHERE application_id = %s
+            """, (application_id,))
+
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned'",
+                (task_id,),
+            )
+            assigned_count = int((cursor.fetchone() or {}).get("cnt") or 0)
+            new_task_status = task_row["status"] if task_row else "ACTIVE"
+            if task_row and task_row["status"] == "IN_PROGRESS" and assigned_count < positions_count:
+                new_task_status = "ACTIVE"
+                cursor.execute("UPDATE tasks SET status = 'ACTIVE', updated_at = NOW() WHERE task_id = %s", (task_id,))
+
+            cursor.execute("""
+                INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+                VALUES (%s, 'TASK_APPLICATION_WITHDRAWN', 'task_applications', %s, %s, NOW())
+            """, (user_id, application_id, json.dumps({
+                "application_id": application_id,
+                "task_id": task_id,
+                "previous_status": app_row["app_status"],
+                "new_task_status": new_task_status,
+                "assigned_count": assigned_count,
+                "positions_count": positions_count,
+            })))
+
+        conn.commit()
+        return {
+            "application_id": application_id,
+            "task_id": task_id,
+            "status": "Withdrawn",
+            "task_status": new_task_status,
+            "assigned_count": assigned_count,
+            "positions_count": positions_count,
+        }
+    except Exception:
+        conn.rollback()
         raise
     finally:
         conn.close()
@@ -4383,10 +4941,18 @@ def get_agent_applications(user_id):
                     ta.status,
                     ta.applied_at,
                     ta.updated_at,
+                    ta.assigned_at,
                     ta.notes,
+                    ta.live_check_status,
+                    ta.live_check_scheduled_at,
+                    ta.live_check_meeting_url,
+                    ta.live_check_notes,
+                    ta.live_check_completed_at,
                     t.task_name,
                     t.description AS task_description,
                     t.status AS task_status,
+                    t.positions_count,
+                    (SELECT COUNT(*) FROM task_applications ta2 WHERE ta2.task_id = t.task_id AND ta2.status = 'Assigned') AS assigned_count,
                     t.work_arrangement,
                     t.location,
                     t.payment_type,
@@ -4426,16 +4992,26 @@ def get_agent_applications(user_id):
                     "application_id": r["application_id"],
                     "task_id": r["task_id"],
                     "task_name": r["task_name"],
+                    "task_description": r.get("task_description"),
                     "category_name": r["category_name"],
                     "status": r["status"],
                     "task_status": r["task_status"],
+                    "positions_count": int(r.get("positions_count") or 1),
+                    "assigned_count": int(r.get("assigned_count") or 0),
+                    "remaining_positions": max(0, int(r.get("positions_count") or 1) - int(r.get("assigned_count") or 0)),
                     "work_arrangement": r["work_arrangement"],
                     "location": r["location"],
                     "expected_duration": r["expected_duration"],
                     "payout": payout_str,
                     "applied_at": r["applied_at"].isoformat() if hasattr(r["applied_at"], "isoformat") else str(r["applied_at"]),
                     "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else str(r["updated_at"]),
-                    "notes": r["notes"]
+                    "assigned_at": r["assigned_at"].isoformat() if r.get("assigned_at") and hasattr(r["assigned_at"], "isoformat") else r.get("assigned_at"),
+                    "notes": r["notes"],
+                    "live_check_status": r.get("live_check_status") or "NOT_REQUESTED",
+                    "live_check_scheduled_at": r["live_check_scheduled_at"].isoformat() if r.get("live_check_scheduled_at") and hasattr(r["live_check_scheduled_at"], "isoformat") else r.get("live_check_scheduled_at"),
+                    "live_check_meeting_url": r.get("live_check_meeting_url"),
+                    "live_check_notes": r.get("live_check_notes"),
+                    "live_check_completed_at": r["live_check_completed_at"].isoformat() if r.get("live_check_completed_at") and hasattr(r["live_check_completed_at"], "isoformat") else r.get("live_check_completed_at"),
                 })
             return results
     except Exception as e:
@@ -4913,6 +5489,16 @@ def get_agent_profile_data(user_id):
             profile["readiness_score"] = readiness
             profile["readiness_checks"] = readiness_checks
 
+            try:
+                from backend.skills_and_docs import get_agent_skills_and_categories
+                sc_data = get_agent_skills_and_categories(agent_id=agent_id)
+                profile["declared_skills"] = sc_data.get("skills", [])
+                profile["specialisations"] = sc_data.get("categories", [])
+            except Exception as sc_err:
+                logger.warning(f"Could not attach skills/categories to profile {agent_id}: {sc_err}")
+                profile["declared_skills"] = []
+                profile["specialisations"] = []
+
             conn.commit()
             return profile
     except Exception as e:
@@ -5154,6 +5740,11 @@ def get_agent_certifications_list(user_id):
                     ac.certificate_number,
                     ac.issuing_organization,
                     ac.credential_url,
+                    ac.document_original_name,
+                    ac.document_storage_key,
+                    ac.document_mime_type,
+                    ac.document_size_bytes,
+                    ac.document_uploaded_at,
                     ac.issue_date,
                     ac.expiry_date,
                     ac.status,
@@ -5196,13 +5787,15 @@ def get_agent_certifications_list(user_id):
                     row["is_expired"] = is_expired
 
                 row["verification_status"] = row["status"]
+                has_doc = bool(row.pop("document_storage_key", None))
+                row["has_document"] = has_doc
                 rows.append(row)
             return rows
     finally:
         conn.close()
 
 
-def create_agent_certification(user_id, cert_data):
+def create_agent_certification(user_id, cert_data, doc_meta=None):
     cert_id = cert_data.get("certification_id")
     custom_name = str(cert_data.get("certification_name", "")).strip()
     issuing_org = str(cert_data.get("issuing_organization", "")).strip()
@@ -5244,7 +5837,16 @@ def create_agent_certification(user_id, cert_data):
 
             final_cert_id = None
             if cert_id:
-                cur.execute("SELECT certification_id FROM certifications WHERE certification_id = %s", (cert_id,))
+                cur.execute("SELECT certification_id FROM certifications WHERE certification_id = %s", (int(cert_id),))
+                c_row = cur.fetchone()
+                if c_row:
+                    final_cert_id = c_row["certification_id"]
+
+            if not final_cert_id and custom_name:
+                cur.execute(
+                    "SELECT certification_id FROM certifications WHERE LOWER(TRIM(certification_name)) = LOWER(%s) LIMIT 1",
+                    (custom_name,),
+                )
                 c_row = cur.fetchone()
                 if c_row:
                     final_cert_id = c_row["certification_id"]
@@ -5258,12 +5860,35 @@ def create_agent_certification(user_id, cert_data):
             if cur.fetchone():
                 raise ValueError(f"A certificate with credential number '{cert_number}' is already registered")
 
+            doc_orig = doc_meta["original_name"] if doc_meta else None
+            doc_key = doc_meta["storage_key"] if doc_meta else None
+            doc_mime = doc_meta["mime_type"] if doc_meta else None
+            doc_size = doc_meta["size_bytes"] if doc_meta else None
+            doc_uploader = user_id if doc_meta else None
+
             cur.execute("""
                 INSERT INTO agent_certifications
-                (agent_id, certification_id, certificate_number, issuing_organization, credential_url, issue_date, expiry_date, status, created_at)
+                (agent_id, certification_id, certificate_number, issuing_organization, credential_url,
+                 document_original_name, document_storage_key, document_mime_type, document_size_bytes,
+                 document_uploaded_at, document_uploaded_by,
+                 issue_date, expiry_date, status, created_at)
                 VALUES
-                (%s, %s, %s, %s, %s, %s, %s, 'PENDING', NOW())
-            """, (agent_id, final_cert_id, cert_number, issuing_org or custom_name or "Accredited Body", credential_url or None, issue_date, expiry_date or None))
+                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NOW())
+            """, (
+                agent_id,
+                final_cert_id,
+                cert_number,
+                issuing_org or custom_name or "Accredited Body",
+                credential_url or None,
+                doc_orig,
+                doc_key,
+                doc_mime,
+                doc_size,
+                datetime.now() if doc_meta else None,
+                doc_uploader,
+                issue_date,
+                expiry_date or None,
+            ))
             new_id = cur.lastrowid
 
             cur.execute("""
@@ -5271,11 +5896,19 @@ def create_agent_certification(user_id, cert_data):
                 VALUES (%s, 'CERTIFICATION_SUBMITTED', 'agent_certifications', %s, 'Submitted certification for verification', NOW())
             """, (user_id, new_id))
 
+            if doc_meta:
+                cur.execute("""
+                    INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+                    VALUES (%s, 'CERTIFICATION_DOCUMENT_UPLOADED', 'agent_certifications', %s, %s, NOW())
+                """, (user_id, new_id, f"Uploaded supporting certificate document ({doc_mime}, {doc_size} bytes)"))
+
             conn.commit()
             return {
                 "agent_certification_id": new_id,
                 "agent_cert_id": new_id,
-                "status": "PENDING"
+                "status": "PENDING",
+                "has_document": bool(doc_meta),
+                "document_original_name": doc_orig,
             }
     except Exception as e:
         conn.rollback()
@@ -5291,7 +5924,7 @@ def delete_agent_certification(user_id, cert_id):
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT ac.agent_certification_id, ac.agent_id, ac.status, ac.expiry_date 
+                SELECT ac.agent_certification_id, ac.agent_id, ac.status, ac.expiry_date, ac.document_storage_key
                 FROM agent_certifications ac
                 JOIN agents a ON ac.agent_id = a.agent_id
                 WHERE ac.agent_certification_id = %s AND a.user_id = %s
@@ -5324,6 +5957,9 @@ def delete_agent_certification(user_id, cert_id):
                 VALUES (%s, 'CERTIFICATION_REMOVED', 'agent_certifications', %s, 'Removed certification record', NOW())
             """, (user_id, cert_id))
             conn.commit()
+            if row.get("document_storage_key"):
+                from backend.file_security import delete_certificate_file
+                delete_certificate_file(row["document_storage_key"])
             return True
     finally:
         conn.close()
@@ -5342,10 +5978,18 @@ def get_admin_pending_verifications():
                     ac.agent_id,
                     u.full_name AS agent_name,
                     u.email AS agent_email,
+                    a.experience_months AS agent_experience_months,
+                    a.location AS agent_location,
+                    a.availability_status AS agent_availability_status,
                     COALESCE(c.certification_name, ac.issuing_organization, 'Certification') AS certification_name,
                     ac.certificate_number,
                     ac.issuing_organization,
                     ac.credential_url,
+                    ac.document_original_name,
+                    ac.document_storage_key,
+                    ac.document_mime_type,
+                    ac.document_size_bytes,
+                    ac.document_uploaded_at,
                     ac.issue_date,
                     ac.expiry_date,
                     ac.status,
@@ -5358,7 +6002,11 @@ def get_admin_pending_verifications():
                 WHERE ac.status = 'PENDING'
                 ORDER BY ac.created_at DESC
             """)
-            certs = [serialize_sql_row(r) for r in cur.fetchall()]
+            certs = []
+            for r in cur.fetchall():
+                item = serialize_sql_row(r)
+                item["has_document"] = bool(item.pop("document_storage_key", None))
+                certs.append(item)
 
             cur.execute("""
                 SELECT 

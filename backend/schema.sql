@@ -363,7 +363,15 @@ CREATE TABLE IF NOT EXISTS `task_applications` (
   `status` enum('Not Applied','Application Submitted','Under Review','Shortlisted','Assigned','Rejected','Withdrawn') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'Application Submitted',
   `applied_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `assigned_at` datetime DEFAULT NULL,
+  `assigned_by` int unsigned DEFAULT NULL,
   `notes` text COLLATE utf8mb4_unicode_ci,
+  `live_check_status` enum('NOT_REQUESTED','SCHEDULED','PASSED','FAILED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'NOT_REQUESTED',
+  `live_check_scheduled_at` datetime DEFAULT NULL,
+  `live_check_meeting_url` varchar(512) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `live_check_notes` text COLLATE utf8mb4_unicode_ci,
+  `live_check_verified_by` int unsigned DEFAULT NULL,
+  `live_check_completed_at` datetime DEFAULT NULL,
   PRIMARY KEY (`application_id`),
   UNIQUE KEY `uq_agent_task` (`agent_id`,`task_id`),
   KEY `idx_agent_id` (`agent_id`),
@@ -465,7 +473,7 @@ CREATE TABLE IF NOT EXISTS `tasks` (
   `category_id` int unsigned NOT NULL,
   `task_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
   `description` text COLLATE utf8mb4_unicode_ci,
-  `status` enum('DRAFT','ACTIVE','INACTIVE','COMPLETED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'DRAFT',
+  `status` enum('DRAFT','ACTIVE','IN_PROGRESS','CANCELLED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'DRAFT',
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `work_arrangement` enum('Remote','Hybrid','On-site') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'Remote',
@@ -494,7 +502,8 @@ CREATE TABLE IF NOT EXISTS `users` (
   `user_id` int unsigned NOT NULL AUTO_INCREMENT,
   `full_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
   `email` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `password_hash` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `password_hash` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `auth_provider` enum('LOCAL','GOOGLE','BOTH') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'LOCAL',
   `role` enum('AGENT','ADMIN','WORKFORCE_OFFICER','PLATFORM_ADMIN') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'AGENT',
   `is_active` tinyint(1) NOT NULL DEFAULT '1',
   `email_verified` tinyint(1) NOT NULL DEFAULT '0',
@@ -507,6 +516,28 @@ CREATE TABLE IF NOT EXISTS `users` (
   KEY `idx_users_active` (`is_active`),
   KEY `idx_users_email_verified` (`email_verified`)
 ) ENGINE=InnoDB AUTO_INCREMENT=7 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: user_sessions
+CREATE TABLE IF NOT EXISTS `user_sessions` (
+  `session_id` char(36) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `role` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `device_info` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `ip_address` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `last_activity_at` datetime NOT NULL,
+  `inactivity_expires_at` datetime NOT NULL,
+  `absolute_expires_at` datetime NOT NULL,
+  `revoked_at` datetime DEFAULT NULL,
+  `revoked_by` int unsigned DEFAULT NULL,
+  `revoke_reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `status` enum('ACTIVE','EXPIRED','REVOKED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ACTIVE',
+  PRIMARY KEY (`session_id`),
+  KEY `idx_user_sessions_user_status` (`user_id`, `status`),
+  KEY `idx_user_sessions_status_inactivity` (`status`, `inactivity_expires_at`),
+  KEY `idx_user_sessions_status_absolute` (`status`, `absolute_expires_at`),
+  CONSTRAINT `fk_user_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`user_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- View: v_eligibility_summary
 CREATE OR REPLACE VIEW `v_eligibility_summary` AS 

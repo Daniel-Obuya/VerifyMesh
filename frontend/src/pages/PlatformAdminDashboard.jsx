@@ -3,6 +3,8 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { platformAdminService } from '../services/platformAdminService';
 import { ThemeToggle } from '../components/common/ThemeToggle';
+import { ChangePasswordPanel } from '../components/common/ChangePasswordPanel';
+import { ActiveSessionsPanel } from '../components/common/ActiveSessionsPanel';
 import {
   Shield,
   Users,
@@ -42,6 +44,7 @@ export const PlatformAdminDashboard = () => {
   const [timeframeDays, setTimeframeDays] = useState('30');
   const [showAlertsPopover, setShowAlertsPopover] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
+  const [isSecurityModalOpen, setIsSecurityModalOpen] = useState(false);
 
   // Data states
   const [overviewData, setOverviewData] = useState(null);
@@ -67,6 +70,18 @@ export const PlatformAdminDashboard = () => {
 
   const [systemHealth, setSystemHealth] = useState(null);
   const [mlGovernance, setMlGovernance] = useState(null);
+  const [credentialGov, setCredentialGov] = useState(null);
+  const [skillsGov, setSkillsGov] = useState(null);
+  const [newSkillForm, setNewSkillForm] = useState({ skill_name: '', category_id: '', description: '' });
+  const [isCreatingSkill, setIsCreatingSkill] = useState(false);
+
+  // Platform-Wide Session Management state
+  const [sessionsList, setSessionsList] = useState([]);
+  const [sessionsSummary, setSessionsSummary] = useState({ active: 0, expired: 0, revoked: 0, long_lived: 0 });
+  const [sessionPagination, setSessionPagination] = useState({ page: 1, total: 0, per_page: 25 });
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionRoleFilter, setSessionRoleFilter] = useState('ALL');
+  const [sessionStatusFilter, setSessionStatusFilter] = useState('ACTIVE');
 
   const [isLoading, setIsLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState(null);
@@ -86,7 +101,10 @@ export const PlatformAdminDashboard = () => {
       title: 'GOVERNANCE',
       items: [
         { id: 'audit', label: 'Audit Logs', icon: FileText },
+        { id: 'sessions', label: 'Active Sessions', icon: Lock },
         { id: 'assessments', label: 'Assessments Audit', icon: CheckCircle2 },
+        { id: 'credentials', label: 'Credential Governance', icon: UserCheck },
+        { id: 'skills', label: 'Skills Catalogue', icon: Sliders },
       ]
     },
     {
@@ -284,6 +302,117 @@ export const PlatformAdminDashboard = () => {
     }
   };
 
+  const loadSessions = async (page = 1) => {
+    try {
+      const res = await platformAdminService.getSessions({
+        page,
+        per_page: 25,
+        search: sessionSearch,
+        role: sessionRoleFilter,
+        status: sessionStatusFilter,
+      });
+      if (res?.success) {
+        const d = res.data || {};
+        setSessionsList(d.sessions || []);
+        setSessionsSummary(d.summary || { active: 0, expired: 0, revoked: 0, long_lived: 0 });
+        setSessionPagination({ page: d.page || 1, total: d.total || 0, per_page: d.per_page || 25 });
+      }
+    } catch (err) {
+      console.error('Failed to load sessions:', err);
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to load platform sessions' });
+    }
+  };
+
+  const handleRevokeSession = async (sessionId) => {
+    setActionLoading(sessionId);
+    setFeedback(null);
+    try {
+      const res = await platformAdminService.revokeSession(sessionId, 'PLATFORM_ADMIN_REVOKED');
+      if (res?.success) {
+        setFeedback({ type: 'success', message: 'Session revoked successfully.' });
+        await loadSessions(sessionPagination.page);
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to revoke session' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleRevokeUserSessions = async (userId, email) => {
+    setActionLoading(`user-${userId}`);
+    setFeedback(null);
+    try {
+      const res = await platformAdminService.revokeUserSessions(userId);
+      if (res?.success) {
+        setFeedback({ type: 'success', message: `Revoked ${res.revoked_count ?? 0} session(s) for ${email}.` });
+        await loadSessions(sessionPagination.page);
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to revoke user sessions' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const loadCredentialGovernance = async (days = timeframeDays) => {
+    try {
+      const res = await platformAdminService.getCredentialGovernance(days);
+      if (res?.success && res?.data) {
+        setCredentialGov(res.data);
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to load credential governance' });
+    }
+  };
+
+  const loadSkillsGovernance = async () => {
+    try {
+      const res = await platformAdminService.getSkillsGovernance();
+      if (res?.success && res?.data) {
+        setSkillsGov(res.data);
+        if (!newSkillForm.category_id && res.data.categories?.length > 0) {
+          setNewSkillForm((prev) => ({ ...prev, category_id: String(res.data.categories[0].category_id) }));
+        }
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to load skills catalogue' });
+    }
+  };
+
+  const handleCreateSkill = async (e) => {
+    e.preventDefault();
+    if (!newSkillForm.skill_name.trim() || !newSkillForm.category_id) return;
+    setIsCreatingSkill(true);
+    try {
+      await platformAdminService.createSkill({
+        skill_name: newSkillForm.skill_name.trim(),
+        category_id: parseInt(newSkillForm.category_id, 10),
+        description: newSkillForm.description.trim() || null
+      });
+      setNewSkillForm((prev) => ({ ...prev, skill_name: '', description: '' }));
+      setFeedback({ type: 'success', message: 'Skill added to central catalogue.' });
+      await loadSkillsGovernance();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to create skill' });
+    } finally {
+      setIsCreatingSkill(false);
+    }
+  };
+
+  const handleToggleSkillActive = async (skill) => {
+    setActionLoading(`skill-${skill.skill_id}`);
+    try {
+      await platformAdminService.updateSkill(skill.skill_id, { is_active: !skill.is_active });
+      setFeedback({ type: 'success', message: `Skill "${skill.skill_name}" ${skill.is_active ? 'deactivated' : 'activated'}.` });
+      await loadSkillsGovernance();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to update skill' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const refreshCurrentTab = async () => {
     setIsLoading(true);
     setFeedback(null);
@@ -291,9 +420,12 @@ export const PlatformAdminDashboard = () => {
       if (activeTab === 'overview') await loadOverview(timeframeDays);
       else if (activeTab === 'users' || activeTab === 'roles') await loadUsers(userPagination.page);
       else if (activeTab === 'audit') await loadAuditLogs(auditPagination.page);
+      else if (activeTab === 'sessions') await loadSessions(sessionPagination.page);
       else if (activeTab === 'assessments') await loadAssessments();
       else if (activeTab === 'health') await loadHealth();
       else if (activeTab === 'ml') await loadMlGovernance();
+      else if (activeTab === 'credentials') await loadCredentialGovernance(timeframeDays);
+      else if (activeTab === 'skills') await loadSkillsGovernance();
     } finally {
       setIsLoading(false);
     }
@@ -586,6 +718,17 @@ export const PlatformAdminDashboard = () => {
                   type="button"
                   onClick={() => {
                     setIsUserMenuOpen(false);
+                    setIsSecurityModalOpen(true);
+                  }}
+                  className={`w-full text-left px-3.5 py-2 font-medium flex items-center gap-2 cursor-pointer ${tableRowHover} ${headingText}`}
+                >
+                  <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                  Security &amp; Password
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsUserMenuOpen(false);
                     refreshCurrentTab();
                   }}
                   className={`w-full text-left px-3.5 py-2 font-medium flex items-center gap-2 cursor-pointer ${tableRowHover} ${headingText}`}
@@ -596,7 +739,7 @@ export const PlatformAdminDashboard = () => {
                 <div className={`border-t my-1 ${isDark ? 'border-[#1b2542]' : 'border-slate-200'}`} />
                 <button
                   type="button"
-                  onClick={logout}
+                  onClick={() => logout('You have been signed out.')}
                   className="w-full text-left px-3.5 py-2 font-medium text-rose-400 hover:bg-rose-950/30 flex items-center gap-2 cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
@@ -707,7 +850,7 @@ export const PlatformAdminDashboard = () => {
             </button>
             <button
               type="button"
-              onClick={logout}
+              onClick={() => logout('You have been signed out.')}
               title={isSidebarCollapsed ? 'Sign Out' : undefined}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
                 isSidebarCollapsed ? 'justify-center' : ''
@@ -1686,6 +1829,194 @@ export const PlatformAdminDashboard = () => {
           )}
 
           {/* ========================================================= */}
+          {/* TAB: PLATFORM-WIDE SESSION MANAGEMENT                     */}
+          {/* ========================================================= */}
+          {activeTab === 'sessions' && (
+            <div className="space-y-6">
+              <div className={`rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${cardCls}`}>
+                <div>
+                  <span className="text-[11px] font-bold text-indigo-400 tracking-wider uppercase block">
+                    SECURITY &amp; SESSION GOVERNANCE
+                  </span>
+                  <h1 className={`text-xl sm:text-2xl font-bold font-sora mt-1 tracking-tight ${headingText}`}>
+                    Platform Session Monitoring &amp; Revocation
+                  </h1>
+                  <p className={`text-xs mt-1 ${mutedText}`}>
+                    Inspect active sessions across all roles (15m Platform Admin, 20m Workforce Officer, 30m Agent; 8h absolute cap).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadSessions(sessionPagination.page)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 cursor-pointer ${inputCls}`}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Refresh Sessions</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <p className={`text-xs ${mutedText}`}>Active Sessions</p>
+                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>{sessionsSummary.active}</p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <p className={`text-xs ${mutedText}`}>Long-Lived (&ge;6h)</p>
+                  <p className="text-2xl font-bold font-sora mt-1 text-amber-400">{sessionsSummary.long_lived}</p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <p className={`text-xs ${mutedText}`}>Expired</p>
+                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>{sessionsSummary.expired}</p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <p className={`text-xs ${mutedText}`}>Revoked</p>
+                  <p className="text-2xl font-bold font-sora mt-1 text-rose-400">{sessionsSummary.revoked}</p>
+                </div>
+              </div>
+
+              <div className={`rounded-2xl p-5 space-y-4 ${cardCls}`}>
+                <div className="flex flex-col md:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${mutedText}`} />
+                    <input
+                      type="text"
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && loadSessions(1)}
+                      placeholder="Search by user name, email, IP, or device..."
+                      className={`w-full pl-9 pr-3 py-2 rounded-xl text-xs border ${inputCls}`}
+                    />
+                  </div>
+                  <select
+                    value={sessionRoleFilter}
+                    onChange={(e) => setSessionRoleFilter(e.target.value)}
+                    className={`px-3 py-2 rounded-xl text-xs border ${inputCls}`}
+                  >
+                    <option value="ALL">All Roles</option>
+                    <option value="PLATFORM_ADMIN">Platform Admin</option>
+                    <option value="WORKFORCE_OFFICER">Workforce Officer</option>
+                    <option value="AGENT">Agent</option>
+                  </select>
+                  <select
+                    value={sessionStatusFilter}
+                    onChange={(e) => setSessionStatusFilter(e.target.value)}
+                    className={`px-3 py-2 rounded-xl text-xs border ${inputCls}`}
+                  >
+                    <option value="ACTIVE">Active</option>
+                    <option value="EXPIRED">Expired</option>
+                    <option value="REVOKED">Revoked</option>
+                    <option value="ALL">All Statuses</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => loadSessions(1)}
+                    className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                  >
+                    Apply
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className={`border-b ${isDark ? 'border-[#1b2542] text-slate-400' : 'border-slate-200 text-slate-500'}`}>
+                        <th className="py-3 px-3 font-semibold">User</th>
+                        <th className="py-3 px-3 font-semibold">Role</th>
+                        <th className="py-3 px-3 font-semibold">Device / IP</th>
+                        <th className="py-3 px-3 font-semibold">Created / Last Activity</th>
+                        <th className="py-3 px-3 font-semibold">Status</th>
+                        <th className="py-3 px-3 font-semibold text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className={`divide-y ${isDark ? 'divide-[#1b2542]/60' : 'divide-slate-100'}`}>
+                      {sessionsList.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className={`py-8 text-center ${mutedText}`}>
+                            No matching sessions found.
+                          </td>
+                        </tr>
+                      ) : (
+                        sessionsList.map((s) => (
+                          <tr key={s.session_id}>
+                            <td className="py-3 px-3">
+                              <p className={`font-semibold ${headingText}`}>{s.full_name}</p>
+                              <p className={`text-[11px] ${mutedText}`}>{s.email}</p>
+                            </td>
+                            <td className="py-3 px-3">
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+                                {s.policy_role}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 max-w-xs">
+                              <p className={`truncate ${headingText}`} title={s.device_info}>{s.device_info}</p>
+                              <p className={`text-[11px] ${mutedText}`}>IP: {s.ip_address}</p>
+                            </td>
+                            <td className="py-3 px-3">
+                              <p className={headingText}>Started: {s.created_at ? new Date(s.created_at).toLocaleString() : '—'}</p>
+                              <p className={`text-[11px] ${mutedText}`}>
+                                Last: {s.last_activity_at ? new Date(s.last_activity_at).toLocaleString() : '—'}
+                              </p>
+                            </td>
+                            <td className="py-3 px-3">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                    s.status === 'ACTIVE'
+                                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                                      : s.status === 'REVOKED'
+                                      ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                                      : 'bg-slate-500/10 text-slate-400 border-slate-500/30'
+                                  }`}
+                                >
+                                  {s.status}
+                                </span>
+                                {s.is_current && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/30">
+                                    Current
+                                  </span>
+                                )}
+                                {s.is_long_lived && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                                    Long-lived ({s.session_age_hours}h)
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-right">
+                              {s.status === 'ACTIVE' && (
+                                <div className="flex items-center justify-end gap-2">
+                                  {!s.is_current && (
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading === s.session_id}
+                                      onClick={() => handleRevokeSession(s.session_id)}
+                                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/30 hover:bg-rose-500/20 cursor-pointer disabled:opacity-50"
+                                    >
+                                      Revoke
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={actionLoading === `user-${s.user_id}`}
+                                    onClick={() => handleRevokeUserSessions(s.user_id, s.email)}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30 hover:bg-amber-500/20 cursor-pointer disabled:opacity-50"
+                                  >
+                                    Revoke All
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ========================================================= */}
           {/* TAB 5: ASSESSMENTS AUDIT & HISTORY                        */}
           {/* ========================================================= */}
           {activeTab === 'assessments' && (
@@ -2193,6 +2524,254 @@ export const PlatformAdminDashboard = () => {
               </div>
             </div>
           )}
+
+          {/* =============================================================== */}
+          {/* CREDENTIAL GOVERNANCE TAB */}
+          {/* =============================================================== */}
+          {activeTab === 'credentials' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Total Credentials</span>
+                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
+                    {credentialGov?.summary?.total_credentials ?? 0}
+                  </p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Pending Queue</span>
+                  <p className="text-2xl font-bold font-sora mt-1 text-amber-400">
+                    {credentialGov?.summary?.pending_count ?? 0}
+                  </p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Verified / Rejected</span>
+                  <p className="text-2xl font-bold font-sora mt-1 text-emerald-400">
+                    {credentialGov?.summary?.verified_count ?? 0}
+                    <span className="text-sm font-normal text-rose-400 ml-2">
+                      / {credentialGov?.summary?.rejected_count ?? 0} rej
+                    </span>
+                  </p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>With Uploaded Document</span>
+                  <p className="text-2xl font-bold font-sora mt-1 text-indigo-400">
+                    {credentialGov?.summary?.with_document_count ?? 0}
+                  </p>
+                  <span className={`text-[10px] ${mutedText}`}>
+                    URLs: {credentialGov?.summary?.with_url_count ?? 0} &bull; Both: {credentialGov?.summary?.with_both_count ?? 0}
+                  </span>
+                </div>
+              </div>
+
+              <div className={`rounded-2xl overflow-hidden ${cardCls}`}>
+                <div className="p-5 border-b border-[#1b2542]/60 flex items-center justify-between">
+                  <div>
+                    <h3 className={`text-sm font-bold font-sora ${headingText}`}>
+                      Credential Verification Oversight History
+                    </h3>
+                    <p className={`text-xs mt-0.5 ${mutedText}`}>
+                      Audit visibility across submitted credentials, document uploads, and Workforce Officer decisions.
+                    </p>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className={tableHeadCls}>
+                        <th className="py-3 px-4">Agent</th>
+                        <th className="py-3 px-4">Credential</th>
+                        <th className="py-3 px-4">Evidence Metadata</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4">Reviewed By</th>
+                      </tr>
+                    </thead>
+                    <tbody className={`divide-y ${dividerCls}`}>
+                      {credentialGov?.recent_verifications?.length > 0 ? (
+                        credentialGov.recent_verifications.map((item) => (
+                          <tr key={item.agent_certification_id} className={tableRowHover}>
+                            <td className="py-3 px-4">
+                              <p className={`font-semibold ${headingText}`}>{item.agent_name}</p>
+                              <p className={`text-[11px] ${mutedText}`}>{item.agent_email}</p>
+                            </td>
+                            <td className="py-3 px-4">
+                              <p className={`font-semibold ${headingText}`}>{item.certification_name}</p>
+                              <p className={`text-[11px] font-mono ${mutedText}`}>{item.certificate_number}</p>
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {item.has_document && (
+                                  <span className="px-2 py-0.5 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-500/30 text-[10px]">
+                                    Doc: {item.document_original_name || 'Attached'}
+                                  </span>
+                                )}
+                                {item.has_url && (
+                                  <span className="px-2 py-0.5 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-500/30 text-[10px]">
+                                    URL Provided
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <span className="font-semibold">{item.status}</span>
+                              {item.rejection_reason && (
+                                <p className="text-[10px] text-rose-400 mt-0.5 max-w-xs truncate">{item.rejection_reason}</p>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <p className={headingText}>{item.reviewer_name || 'Pending Review'}</p>
+                              {item.reviewed_at && (
+                                <p className={`text-[10px] ${mutedText}`}>{new Date(item.reviewed_at).toLocaleString()}</p>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan="5" className={`py-8 text-center ${mutedText}`}>
+                            No credential verification records found.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* =============================================================== */}
+          {/* SKILLS CATALOGUE & AGENT COVERAGE TAB */}
+          {/* =============================================================== */}
+          {activeTab === 'skills' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Active Catalogue Skills</span>
+                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
+                    {skillsGov?.governance?.summary?.active_skills ?? 0}
+                  </p>
+                  <span className={`text-[10px] ${mutedText}`}>
+                    Inactive: {skillsGov?.governance?.summary?.inactive_skills ?? 0}
+                  </span>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Agents With Skills</span>
+                  <p className="text-2xl font-bold font-sora mt-1 text-indigo-400">
+                    {skillsGov?.governance?.summary?.agents_with_skills ?? 0}
+                    <span className={`text-xs font-normal ml-1 ${mutedText}`}>
+                      / {skillsGov?.governance?.summary?.total_agents ?? 0}
+                    </span>
+                  </p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Agents With Categories</span>
+                  <p className="text-2xl font-bold font-sora mt-1 text-emerald-400">
+                    {skillsGov?.governance?.summary?.agents_with_categories ?? 0}
+                    <span className={`text-xs font-normal ml-1 ${mutedText}`}>
+                      / {skillsGov?.governance?.summary?.total_agents ?? 0}
+                    </span>
+                  </p>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Categories Governed</span>
+                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
+                    {skillsGov?.categories?.length ?? 0}
+                  </p>
+                </div>
+              </div>
+
+              {/* Add Skill Form */}
+              <form onSubmit={handleCreateSkill} className={`rounded-2xl p-5 ${cardCls} space-y-4`}>
+                <h3 className={`text-sm font-bold font-sora ${headingText}`}>Add Standardised Skill to Catalogue</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    placeholder="Skill name (e.g. CRM Management)"
+                    value={newSkillForm.skill_name}
+                    onChange={(e) => setNewSkillForm({ ...newSkillForm, skill_name: e.target.value })}
+                    className={`px-3 py-2 rounded-xl text-xs ${inputCls}`}
+                    required
+                  />
+                  <select
+                    value={newSkillForm.category_id}
+                    onChange={(e) => setNewSkillForm({ ...newSkillForm, category_id: e.target.value })}
+                    className={`px-3 py-2 rounded-xl text-xs ${inputCls}`}
+                    required
+                  >
+                    {(skillsGov?.categories || []).map((c) => (
+                      <option key={c.category_id} value={String(c.category_id)}>{c.category_name}</option>
+                    ))}
+                  </select>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Short description (optional)"
+                      value={newSkillForm.description}
+                      onChange={(e) => setNewSkillForm({ ...newSkillForm, description: e.target.value })}
+                      className={`flex-1 px-3 py-2 rounded-xl text-xs ${inputCls}`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={isCreatingSkill}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer disabled:opacity-50"
+                    >
+                      {isCreatingSkill ? 'Adding...' : 'Add Skill'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {/* Catalogue Table */}
+              <div className={`rounded-2xl overflow-hidden ${cardCls}`}>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className={tableHeadCls}>
+                        <th className="py-3 px-4">Skill Name</th>
+                        <th className="py-3 px-4">Category</th>
+                        <th className="py-3 px-4">Agent Profiles</th>
+                        <th className="py-3 px-4">Task Tags</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4 text-right">Governance</th>
+                      </tr>
+                    </thead>
+                    <tbody className={`divide-y ${dividerCls}`}>
+                      {(skillsGov?.catalogue || []).map((sk) => (
+                        <tr key={sk.skill_id} className={tableRowHover}>
+                          <td className="py-3 px-4">
+                            <p className={`font-semibold ${headingText}`}>{sk.skill_name}</p>
+                            {sk.description && <p className={`text-[11px] ${mutedText}`}>{sk.description}</p>}
+                          </td>
+                          <td className="py-3 px-4">{sk.category_name}</td>
+                          <td className="py-3 px-4 font-mono">{sk.agent_count ?? 0}</td>
+                          <td className="py-3 px-4 font-mono">{sk.task_count ?? 0}</td>
+                          <td className="py-3 px-4">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              sk.is_active
+                                ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
+                                : 'bg-slate-800 text-slate-400 border border-slate-700'
+                            }`}>
+                              {sk.is_active ? 'ACTIVE' : 'INACTIVE'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={actionLoading === `skill-${sk.skill_id}`}
+                              onClick={() => handleToggleSkillActive(sk)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-600 hover:text-white cursor-pointer"
+                            >
+                              {sk.is_active ? 'Deactivate' : 'Activate'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
         </main>
         </div>
       </div>
@@ -2417,6 +2996,29 @@ export const PlatformAdminDashboard = () => {
               >
                 Close Profile
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Platform Admin Security & Password Modal */}
+      {isSecurityModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-[#0b1020] rounded-2xl border border-[#202e52] shadow-2xl overflow-hidden text-[#e8ebf7]">
+            <div className="px-6 py-4 border-b border-[#1b2542] flex items-center justify-between bg-[#0d1428] shrink-0">
+              <h3 className="text-sm font-bold font-sora text-white">Platform Admin — Account Security &amp; Sessions</h3>
+              <button
+                type="button"
+                onClick={() => setIsSecurityModalOpen(false)}
+                className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-[#151f38] cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-5">
+              <ChangePasswordPanel />
+              <ActiveSessionsPanel compact />
             </div>
           </div>
         </div>

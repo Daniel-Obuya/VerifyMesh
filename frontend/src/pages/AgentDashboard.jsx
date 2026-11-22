@@ -22,7 +22,9 @@ import {
   RefreshCw,
   Star,
   XCircle,
-  Send
+  Send,
+  Video,
+  ExternalLink
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { competencyService } from '../services/competencyService';
@@ -119,9 +121,43 @@ export const AgentDashboard = () => {
   const [isLoadingTasks, setIsLoadingTasks] = useState(true);
   const [myApplications, setMyApplications] = useState([]);
   const [dashboardError, setDashboardError] = useState(null);
+  const [retakeRequests, setRetakeRequests] = useState([]);
+  const [retakeModal, setRetakeModal] = useState({ isOpen: false, topicId: null, topicName: '' });
+  const [retakeReason, setRetakeReason] = useState('');
+  const [retakeError, setRetakeError] = useState(null);
+  const [isSubmittingRetake, setIsSubmittingRetake] = useState(false);
+
+  const loadRetakeRequests = async () => {
+    try {
+      const res = await competencyService.getRetakeRequests();
+      if (res?.success && Array.isArray(res.data)) {
+        setRetakeRequests(res.data);
+      }
+    } catch {
+      // ignore silently on initial load
+    }
+  };
+
+  const handleSubmitRetakeRequest = async (e) => {
+    e.preventDefault();
+    if (!retakeModal.topicId) return;
+    setIsSubmittingRetake(true);
+    setRetakeError(null);
+    try {
+      await competencyService.requestTopicRetake(retakeModal.topicId, retakeReason);
+      setRetakeModal({ isOpen: false, topicId: null, topicName: '' });
+      setRetakeReason('');
+      await loadRetakeRequests();
+    } catch (err) {
+      setRetakeError(err?.message || 'Failed to submit retake request.');
+    } finally {
+      setIsSubmittingRetake(false);
+    }
+  };
 
   // Load live dashboard state from authoritative backend
   const fetchDashboardData = async () => {
+    loadRetakeRequests();
     setIsCheckingStatus(true);
     setIsLoadingTasks(true);
     setDashboardError(null);
@@ -1117,11 +1153,56 @@ export const AgentDashboard = () => {
                           </div>
                         </div>
 
-                        <div className="mt-4 pt-3 border-t border-[#1b2542] text-xs">
+                        <div className="mt-4 pt-3 border-t border-[#1b2542] text-xs space-y-2">
+                          {app.live_check_status === 'SCHEDULED' && !isAssigned && !isRejected && (
+                            <div className="p-3 rounded-xl bg-amber-950/30 text-amber-200 border border-amber-500/40 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold flex items-center gap-1.5 text-amber-300">
+                                  <Video className="w-3.5 h-3.5 shrink-0" />
+                                  Live Verification Scheduled
+                                </span>
+                                <span className="text-[11px] text-amber-200/80">
+                                  {app.live_check_scheduled_at ? new Date(app.live_check_scheduled_at).toLocaleString() : 'TBD'}
+                                </span>
+                              </div>
+                              {app.live_check_notes && (
+                                <p className="text-[11px] text-slate-300">{app.live_check_notes}</p>
+                              )}
+                              {app.live_check_meeting_url && (
+                                <a
+                                  href={app.live_check_meeting_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-colors"
+                                >
+                                  <span>Join Live Check</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          )}
+                          {app.live_check_status === 'PASSED' && !isAssigned && !isRejected && (
+                            <div className="p-2.5 rounded-xl bg-emerald-950/30 text-emerald-300 font-medium flex items-center gap-2 border border-emerald-500/30 text-xs">
+                              <Video className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              <span>Live Verification Passed — awaiting final task assignment.</span>
+                            </div>
+                          )}
                           {isAssigned ? (
-                            <div className="p-2.5 rounded-xl bg-emerald-950/40 text-emerald-300 font-medium flex items-center gap-2 border border-emerald-500/30 text-xs">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                              <span>You are assigned to this task! Deliverables coordination active.</span>
+                            <div className="p-3 rounded-xl bg-emerald-950/40 text-emerald-200 border border-emerald-500/30 text-xs space-y-1.5">
+                              <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                                <span>
+                                  Assignment Confirmed{app.assigned_at ? ` (${new Date(app.assigned_at).toLocaleDateString()})` : ''}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-300 leading-relaxed">
+                                You have been selected and assigned to this task. Work execution and coordination take place outside VerifyMesh per your Workforce Officer&apos;s instructions.
+                              </p>
+                              {app.task_description && (
+                                <p className="text-[11px] text-slate-400 line-clamp-2 pt-0.5">
+                                  Task brief: {app.task_description}
+                                </p>
+                              )}
                             </div>
                           ) : isShortlisted ? (
                             <div className="p-2.5 rounded-xl bg-indigo-950/40 text-indigo-300 font-medium flex items-center gap-2 border border-indigo-500/30 text-xs">
@@ -1196,6 +1277,44 @@ export const AgentDashboard = () => {
                         <p className="text-xs text-slate-300 mt-2.5 leading-relaxed line-clamp-2">
                           {task.description}
                         </p>
+
+                        {/* Advisory Relevance Match & Descriptive Skill Tags */}
+                        {(task.relevance_match?.match_score > 0 || task.required_skills) && (
+                          <div className="mt-2.5 space-y-1.5">
+                            {task.relevance_match && task.relevance_match.match_score > 0 && (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                    task.relevance_match.match_score >= 70
+                                      ? 'bg-emerald-950/50 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-indigo-950/50 text-indigo-300 border-indigo-500/30'
+                                  }`}
+                                  title="Profile relevance score (advisory only; does not replace mandatory eligibility rules)"
+                                >
+                                  {task.relevance_match.match_tier} ({task.relevance_match.match_score}%)
+                                </span>
+                                {task.relevance_match.reasons?.length > 0 && (
+                                  <span className="text-[10px] text-slate-400 truncate">
+                                    {task.relevance_match.reasons[0]}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {task.required_skills && (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {task.required_skills.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 4).map((skill) => (
+                                  <span
+                                    key={skill}
+                                    className="px-2 py-0.5 rounded-md text-[10px] bg-[#131d3b] text-slate-300 border border-[#24335c]"
+                                  >
+                                    {skill}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         {/* Task-Driven Assessment Topic Box */}
                         <div className={`mt-4 p-3 rounded-xl border text-xs ${
@@ -1273,12 +1392,55 @@ export const AgentDashboard = () => {
                           </div>
                         </div>
 
-                        {task.blocking_reason && !task.can_apply && (!task.application_status || task.application_status === 'Not Applied') && (
-                          <div className="mt-3 p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-300 leading-snug flex items-start gap-2">
-                            <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                            <span>{task.blocking_reason}</span>
-                          </div>
-                        )}
+                        {task.blocking_reason && !task.can_apply && (!task.application_status || task.application_status === 'Not Applied') && (() => {
+                          const lockedTopic = task.required_topics?.find(rt => rt.status !== 'Passed') || task.required_topics?.[0];
+                          const latestRetake = lockedTopic
+                            ? retakeRequests.find(rr => rr.topic_id === lockedTopic.topic_id)
+                            : null;
+                          const isAttemptLocked = task.state === 'Attempt Limit Reached' && lockedTopic;
+
+                          return (
+                            <div className="mt-3 p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-300 leading-snug space-y-2">
+                              <div className="flex items-start gap-2">
+                                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                <span>{task.blocking_reason}</span>
+                              </div>
+
+                              {isAttemptLocked && (
+                                <div className="pt-1.5 border-t border-amber-500/20 flex items-center justify-between gap-2 flex-wrap">
+                                  {latestRetake?.status === 'PENDING' ? (
+                                    <span className="px-2 py-0.5 rounded-md bg-indigo-950/70 text-indigo-300 border border-indigo-500/30 text-[10px] font-semibold">
+                                      Retake Request Pending Review
+                                    </span>
+                                  ) : (
+                                    <>
+                                      {latestRetake?.status === 'DENIED' && (
+                                        <span className="text-[10px] text-rose-300">
+                                          Previous request denied{latestRetake.review_notes ? `: ${latestRetake.review_notes}` : ''}
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setRetakeError(null);
+                                          setRetakeReason('');
+                                          setRetakeModal({
+                                            isOpen: true,
+                                            topicId: lockedTopic.topic_id,
+                                            topicName: lockedTopic.name || lockedTopic.topic_name || 'Assessment Topic',
+                                          });
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 text-[11px] font-semibold cursor-pointer transition-colors"
+                                      >
+                                        Request Retake
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       <div className="pt-3.5 flex items-center justify-between border-t border-[#1b2542] mt-4">
@@ -1364,6 +1526,54 @@ export const AgentDashboard = () => {
         isOpen={isHelpModalOpen}
         onClose={() => setIsHelpModalOpen(false)}
       />
+
+      {retakeModal.isOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+          <div className="w-full max-w-md bg-[#0d1428] rounded-2xl shadow-2xl border border-[#2b3a67] p-6 text-white space-y-4">
+            <div>
+              <h3 className="text-base font-bold font-sora text-white">Request Assessment Retake</h3>
+              <p className="text-xs text-slate-400 mt-1">
+                Topic: <strong className="text-indigo-300">{retakeModal.topicName}</strong>
+              </p>
+            </div>
+            <form onSubmit={handleSubmitRetakeRequest} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Reason / Appeal Details <span className="text-rose-400">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  minLength={10}
+                  value={retakeReason}
+                  onChange={(e) => setRetakeReason(e.target.value)}
+                  placeholder="Explain any technical issue or reason for requesting an extra attempt (min 10 characters)..."
+                  className="w-full px-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              {retakeError && (
+                <p className="text-xs text-rose-400">{retakeError}</p>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRetakeModal({ isOpen: false, topicId: null, topicName: '' })}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingRetake}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingRetake ? 'Sending...' : 'Submit Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

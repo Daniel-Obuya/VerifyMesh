@@ -3,7 +3,7 @@ import logging
 import math
 from datetime import datetime
 from flask import Blueprint, request, jsonify
-from backend.auth_routes import decode_auth_token
+from backend.auth_routes import authenticate_request
 from backend.db import (
     find_user_by_id,
     normalize_role,
@@ -12,6 +12,7 @@ from backend.db import (
     reset_agent_assessment,
     get_agent_tasks_with_eligibility,
     apply_for_task,
+    withdraw_agent_application,
     get_agent_applications,
     get_agent_recent_activities,
     COMPETENCY_ENUM_TO_LABEL,
@@ -81,51 +82,18 @@ FORBIDDEN_PROTECTED_FEATURES = {
 
 def get_authenticated_agent():
     """
-    Verify the Bearer token, check active account status, and enforce
+    Verify the Bearer token, server-side session, active account status, and enforce
     the Agent role against the live MySQL database on every request.
     Returns (user_id, role, None) on success.
     Returns (None, None, (response, http_code)) on failure.
     """
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return None, None, (
-            jsonify({"success": False, "error": "Authorization token required."}), 401
-        )
-    token = auth_header[len("Bearer "):].strip()
-    payload = decode_auth_token(token)
-    if not payload:
-        return None, None, (
-            jsonify({"success": False, "error": "Invalid or expired token."}), 401
-        )
-
-    user_id = payload.get("uid")
-    if not user_id:
-        return None, None, (
-            jsonify({"success": False, "error": "Malformed token: missing uid."}), 401
-        )
-
-    user, db_err = find_user_by_id(user_id)
-    if db_err:
-        return None, None, (
-            jsonify({"success": False, "error": "Database service is currently unavailable."}), 503
-        )
-    if not user:
-        return None, None, (
-            jsonify({"success": False, "error": "User account no longer exists or session is invalid."}), 401
-        )
-
-    if not user.get("is_active", True):
-        return None, None, (
-            jsonify({"success": False, "error": "Account is inactive or suspended. Please contact your administrator."}), 403
-        )
-
-    canonical_role = normalize_role(user.get("role", ""))
-    if canonical_role not in ("Agent", "AGENT"):
-        return None, None, (
-            jsonify({"success": False, "error": "Agent role required."}), 403
-        )
-
-    return user_id, canonical_role, None
+    user, canonical_role, _session, err = authenticate_request(
+        allowed_roles=("Agent", "AGENT"),
+        touch=True,
+    )
+    if err:
+        return None, None, err
+    return user["id"], canonical_role, None
 
 
 def _opt_float(value):
@@ -270,6 +238,29 @@ def agent_applications():
         }), 200
     except Exception as e:
         logger.error(f"Error fetching applications for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@competency_bp.route("/applications/<int:application_id>/withdraw", methods=["POST"])
+def withdraw_application(application_id):
+    """Allow an agent to withdraw their own application (reopens IN_PROGRESS task to ACTIVE if assigned)."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    try:
+        res = withdraw_agent_application(user_id, application_id)
+        return jsonify({
+            "success": True,
+            "message": "Application withdrawn successfully.",
+            "data": res,
+        }), 200
+    except PermissionError as pe:
+        return jsonify({"success": False, "error": str(pe)}), 403
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error withdrawing application {application_id} for user {user_id}: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -487,23 +478,257 @@ def agent_certifications():
 
 @competency_bp.route("/certifications", methods=["POST"])
 def add_certification():
-    """Submit a new certification for verification."""
+    """Submit a new certification for verification (supports JSON or multipart/form-data with document upload)."""
     user_id, _role, err = get_authenticated_agent()
     if err:
         return err
 
-    payload = request.get_json(silent=True) or {}
+    from backend.file_security import validate_and_save_certificate_file, delete_certificate_file
+
+    doc_meta = None
+    if request.content_type and "multipart/form-data" in request.content_type.lower():
+        payload = {
+            "certification_id": request.form.get("certification_id"),
+            "certification_name": request.form.get("certification_name", ""),
+            "issuing_organization": request.form.get("issuing_organization", ""),
+            "certificate_number": request.form.get("certificate_number", ""),
+            "credential_url": request.form.get("credential_url", ""),
+            "issue_date": request.form.get("issue_date", ""),
+            "expiry_date": request.form.get("expiry_date") or None,
+        }
+        uploaded_file = request.files.get("document")
+        if uploaded_file and uploaded_file.filename:
+            try:
+                doc_meta = validate_and_save_certificate_file(uploaded_file)
+            except ValueError as ve:
+                return jsonify({"success": False, "error": str(ve)}), 400
+    else:
+        payload = request.get_json(silent=True) or {}
+
     try:
-        res = create_agent_certification(user_id, payload)
+        res = create_agent_certification(user_id, payload, doc_meta=doc_meta)
         return jsonify({
             "success": True,
             "message": "Certification submitted for verification.",
             "data": res
         }), 201
     except ValueError as ve:
+        if doc_meta:
+            delete_certificate_file(doc_meta["storage_key"])
         return jsonify({"success": False, "error": str(ve)}), 400
     except Exception as e:
+        if doc_meta:
+            delete_certificate_file(doc_meta["storage_key"])
         return jsonify({"success": False, "error": f"Failed to submit certification: {str(e)}"}), 500
+
+
+@competency_bp.route("/certifications/<int:cert_id>", methods=["PUT"])
+def resubmit_certification(cert_id):
+    """Update/resubmit a PENDING or REJECTED certification with optional document replacement."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from backend.file_security import validate_and_save_certificate_file, delete_certificate_file
+    from backend.skills_and_docs import resubmit_agent_certification
+
+    doc_meta = None
+    remove_document = False
+    if request.content_type and "multipart/form-data" in request.content_type.lower():
+        payload = {
+            "issuing_organization": request.form.get("issuing_organization", ""),
+            "certificate_number": request.form.get("certificate_number", ""),
+            "credential_url": request.form.get("credential_url", ""),
+            "issue_date": request.form.get("issue_date", ""),
+            "expiry_date": request.form.get("expiry_date") or None,
+        }
+        remove_document = str(request.form.get("remove_document", "")).lower() in ("true", "1", "yes")
+        uploaded_file = request.files.get("document")
+        if uploaded_file and uploaded_file.filename:
+            try:
+                doc_meta = validate_and_save_certificate_file(uploaded_file)
+            except ValueError as ve:
+                return jsonify({"success": False, "error": str(ve)}), 400
+    else:
+        payload = request.get_json(silent=True) or {}
+        remove_document = bool(payload.get("remove_document"))
+
+    try:
+        res = resubmit_agent_certification(
+            user_id, cert_id, payload, doc_meta=doc_meta, remove_document=remove_document
+        )
+        return jsonify({
+            "success": True,
+            "message": "Certification resubmitted for verification.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        if doc_meta:
+            delete_certificate_file(doc_meta["storage_key"])
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        if doc_meta:
+            delete_certificate_file(doc_meta["storage_key"])
+        return jsonify({"success": False, "error": f"Failed to resubmit certification: {str(e)}"}), 500
+
+
+@competency_bp.route("/certifications/<int:cert_id>/document", methods=["GET"])
+def download_own_certificate_document(cert_id):
+    """Serve an uploaded certificate document only to its owning authenticated agent."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from flask import send_file
+    from backend.skills_and_docs import get_certificate_document_record
+    from backend.file_security import resolve_certificate_file_path, sanitize_display_filename
+
+    rec = get_certificate_document_record(cert_id)
+    if not rec:
+        return jsonify({"success": False, "error": "Certification record not found"}), 404
+    if int(rec["owner_user_id"]) != int(user_id):
+        return jsonify({"success": False, "error": "Forbidden: You cannot access another agent's certificate document."}), 403
+    if not rec.get("document_storage_key"):
+        return jsonify({"success": False, "error": "No supporting document attached to this credential."}), 404
+
+    file_path = resolve_certificate_file_path(rec["document_storage_key"])
+    if not file_path:
+        return jsonify({"success": False, "error": "Document file unavailable on server."}), 404
+
+    resp = send_file(
+        str(file_path),
+        mimetype=rec.get("document_mime_type") or "application/octet-stream",
+        as_attachment=False,
+        download_name=sanitize_display_filename(rec.get("document_original_name")),
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@competency_bp.route("/skills-catalogue", methods=["GET"])
+def get_agent_skills_catalogue():
+    """Return active skills catalogue, categories, and upload policy limits."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from backend.config import Config
+    from backend.skills_and_docs import get_skills_catalogue, get_agent_skills_and_categories
+    from backend.db import get_mysql_connection, serialize_sql_row
+
+    category_id = request.args.get("category_id")
+    search = request.args.get("search")
+    skills = get_skills_catalogue(include_inactive=False, category_id=category_id, search=search)
+    agent_sc = get_agent_skills_and_categories(user_id=user_id)
+
+    certifications = []
+    conn = get_mysql_connection()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT c.certification_id, c.category_id, cat.category_name,
+                           c.certification_name, c.description, c.validity_period_months
+                    FROM certifications c
+                    LEFT JOIN categories cat ON c.category_id = cat.category_id
+                    ORDER BY c.certification_name ASC
+                """)
+                certifications = [serialize_sql_row(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "skills": skills,
+            "categories": agent_sc.get("available_categories", []),
+            "certifications": certifications,
+            "upload_policy": {
+                "max_file_size_bytes": Config.CERT_MAX_FILE_SIZE_BYTES,
+                "allowed_extensions": ["pdf", "jpg", "jpeg", "png"],
+            },
+        },
+    }), 200
+
+
+@competency_bp.route("/profile/skills", methods=["GET"])
+def get_profile_skills_route():
+    """Return the authenticated agent's declared skills and category specialisations."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from backend.skills_and_docs import get_agent_skills_and_categories
+    data = get_agent_skills_and_categories(user_id=user_id)
+    return jsonify({"success": True, "data": data}), 200
+
+
+@competency_bp.route("/profile/skills", methods=["POST"])
+def add_profile_skill_route():
+    """Add a skill from the central catalogue to the authenticated agent's profile."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    skill_id = payload.get("skill_id")
+    if not skill_id:
+        return jsonify({"success": False, "error": "skill_id is required"}), 400
+
+    from backend.skills_and_docs import add_agent_skill, get_agent_skills_and_categories
+    try:
+        add_agent_skill(
+            user_id,
+            skill_id,
+            proficiency_level=payload.get("proficiency_level", "INTERMEDIATE"),
+            notes=payload.get("notes"),
+        )
+        updated = get_agent_skills_and_categories(user_id=user_id)
+        return jsonify({"success": True, "message": "Skill added to profile.", "data": updated}), 201
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to add skill: {str(e)}"}), 500
+
+
+@competency_bp.route("/profile/skills/<int:skill_id>", methods=["DELETE"])
+def remove_profile_skill_route(skill_id):
+    """Remove a skill from the authenticated agent's profile."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from backend.skills_and_docs import remove_agent_skill, get_agent_skills_and_categories
+    try:
+        remove_agent_skill(user_id, skill_id)
+        updated = get_agent_skills_and_categories(user_id=user_id)
+        return jsonify({"success": True, "message": "Skill removed from profile.", "data": updated}), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to remove skill: {str(e)}"}), 500
+
+
+@competency_bp.route("/profile/categories", methods=["PUT"])
+def update_profile_categories_route():
+    """Update the authenticated agent's category specialisations."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    category_ids = payload.get("category_ids", [])
+
+    from backend.skills_and_docs import set_agent_categories, get_agent_skills_and_categories
+    try:
+        set_agent_categories(user_id, category_ids)
+        updated = get_agent_skills_and_categories(user_id=user_id)
+        return jsonify({"success": True, "message": "Specialisations updated.", "data": updated}), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to update specialisations: {str(e)}"}), 500
 
 
 @competency_bp.route("/certifications/<int:cert_id>", methods=["DELETE"])
@@ -2063,26 +2288,71 @@ def get_attempt_details(attempt_id):
             subscores = json.loads(attempt["subscores_json"]) if isinstance(attempt["subscores_json"], str) else (attempt["subscores_json"] or {})
             decision_det = json.loads(attempt["decision_details"]) if isinstance(attempt["decision_details"], str) else (attempt["decision_details"] or {})
 
-            # Also retrieve current task eligibility if task_id exists
+            # Also retrieve current task eligibility & staffing if task_id exists
             task_eligibility = None
             if attempt["task_id"]:
+                cursor.execute(
+                    """
+                    SELECT t.task_id, t.task_name, t.status AS task_status, t.positions_count,
+                           (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id AND ta.status = 'Assigned') AS assigned_count
+                    FROM tasks t
+                    WHERE t.task_id = %s
+                    LIMIT 1
+                    """,
+                    (attempt["task_id"],),
+                )
+                task_meta = cursor.fetchone()
+                pos_cnt = int((task_meta or {}).get("positions_count") or 1)
+                asg_cnt = int((task_meta or {}).get("assigned_count") or 0)
+                rem_pos = max(0, pos_cnt - asg_cnt)
+                t_status = (task_meta or {}).get("task_status") or "ACTIVE"
+
                 tasks = get_agent_tasks_with_eligibility(user_id)
                 target = next((t for t in tasks if t["task_id"] == attempt["task_id"]), None)
                 if target:
                     next_topic = None
                     if target.get("required_topics"):
                         next_topic = next((top for top in target["required_topics"] if top["status"] != "Passed"), None)
+                    no_positions = rem_pos <= 0 or t_status != "ACTIVE"
+                    can_apply_effective = bool(target["can_apply"]) and not no_positions
+                    blocking_eff = target["blocking_reason"]
+                    state_eff = target["state"]
+                    if no_positions and target.get("application_status", "Not Applied") == "Not Applied":
+                        state_eff = "No Positions Available" if rem_pos <= 0 else f"Task {t_status}"
+                        blocking_eff = "All required positions for this task have been filled." if rem_pos <= 0 else f"Task is currently {t_status} and not accepting new applications."
+
                     task_eligibility = {
                         "task_id": target["task_id"],
                         "task_title": target["title"],
-                        "can_apply": target["can_apply"],
+                        "task_status": t_status,
+                        "positions_count": pos_cnt,
+                        "assigned_count": asg_cnt,
+                        "remaining_positions": rem_pos,
+                        "can_apply": can_apply_effective,
                         "is_eligible": target["is_eligible"],
-                        "blocking_reason": target["blocking_reason"],
-                        "state": target["state"],
+                        "blocking_reason": blocking_eff,
+                        "state": state_eff,
                         "all_topics_passed": target.get("all_topics_passed", False),
                         "required_topics": target.get("required_topics", []),
                         "next_topic_needed": next_topic,
                         "prerequisites": target["prerequisites"]
+                    }
+                elif task_meta:
+                    task_eligibility = {
+                        "task_id": task_meta["task_id"],
+                        "task_title": task_meta["task_name"],
+                        "task_status": t_status,
+                        "positions_count": pos_cnt,
+                        "assigned_count": asg_cnt,
+                        "remaining_positions": rem_pos,
+                        "can_apply": False,
+                        "is_eligible": False,
+                        "blocking_reason": "All required positions for this task have been filled." if rem_pos <= 0 else f"Task is currently {t_status} and not accepting applications.",
+                        "state": "No Positions Available" if rem_pos <= 0 else f"Task {t_status}",
+                        "all_topics_passed": False,
+                        "required_topics": [],
+                        "next_topic_needed": None,
+                        "prerequisites": {},
                     }
 
             return jsonify({
@@ -2102,10 +2372,10 @@ def get_attempt_details(attempt_id):
                     "submitted_at": attempt["submitted_at"].isoformat() if attempt["submitted_at"] and hasattr(attempt["submitted_at"], "isoformat") else (str(attempt["submitted_at"]) if attempt["submitted_at"] else None),
                     "subscores": subscores,
                     "prediction": {
-                        "competency_label": decision_det.get("competency_label", "Competent"),
-                        "decision_label": decision_det.get("decision_label", "Eligible"),
-                        "confidence": decision_det.get("confidence", 78),
-                        "probabilities": decision_det.get("probabilities", {})
+                        "competency_label": decision_det.get("competency_label"),
+                        "decision_label": decision_det.get("decision_label"),
+                        "confidence": decision_det.get("confidence"),
+                        "probabilities": decision_det.get("probabilities") or {}
                     },
                     "task_eligibility": task_eligibility
                 }
@@ -2135,3 +2405,39 @@ def get_task_details(task_id):
         "success": True,
         "data": target
     }), 200
+
+
+@competency_bp.route("/retake-requests", methods=["GET"])
+def agent_retake_requests():
+    """List assessment retake requests submitted by the authenticated agent."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    from backend.retake_requests import get_agent_retake_requests
+    topic_id = request.args.get("topic_id", type=int)
+    rows = get_agent_retake_requests(user_id, topic_id=topic_id)
+    return jsonify({"success": True, "data": rows}), 200
+
+
+@competency_bp.route("/topics/<int:topic_id>/retake-request", methods=["POST"])
+def submit_topic_retake_request(topic_id):
+    """Submit an in-app retake appeal to the Workforce Officer queue."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    reason = payload.get("reason", "")
+    from backend.retake_requests import create_retake_request
+    try:
+        created = create_retake_request(user_id, topic_id, reason)
+        return jsonify({
+            "success": True,
+            "message": "Retake request sent to Workforce Officer for review.",
+            "data": created,
+        }), 201
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to submit retake request: {str(e)}"}), 500

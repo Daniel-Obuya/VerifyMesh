@@ -180,6 +180,16 @@ export const adminService = {
   },
 
   /**
+   * Cancel an applicant's assignment and reopen slot if applicable
+   * @param {number|string} applicationId
+   * @param {string} [reason]
+   * @returns {Promise<Object>}
+   */
+  async unassignTaskApplication(applicationId, reason = '') {
+    return api.post(`/admin/applications/${applicationId}/unassign`, { reason });
+  },
+
+  /**
    * Update status of an application (e.g. Shortlisted, Rejected, Under Review)
    * @param {number|string} applicationId
    * @param {string} status
@@ -191,6 +201,26 @@ export const adminService = {
       status,
       notes,
     });
+  },
+
+  /**
+   * Schedule an optional Post-Shortlist Live Verification check for an applicant
+   * @param {number|string} applicationId
+   * @param {{ scheduled_at: string, meeting_url: string, notes?: string }} data
+   * @returns {Promise<Object>}
+   */
+  async scheduleLiveCheck(applicationId, data) {
+    return api.post(`/admin/applications/${applicationId}/schedule-live-check`, data);
+  },
+
+  /**
+   * Record the outcome ('PASSED'|'FAILED') of a Post-Shortlist Live Verification check
+   * @param {number|string} applicationId
+   * @param {{ outcome: 'PASSED'|'FAILED', notes?: string }} data
+   * @returns {Promise<Object>}
+   */
+  async completeLiveCheck(applicationId, data) {
+    return api.post(`/admin/applications/${applicationId}/complete-live-check`, data);
   },
 
   /**
@@ -212,5 +242,29 @@ export const adminService = {
   async getAgentAssessmentHistory(agentId, topicId = null) {
     const params = topicId ? `?topic_id=${topicId}` : '';
     return api.get(`/admin/agents/${agentId}/assessment-history${params}`);
+  },
+
+  async fetchCertificateDocument(certId) {
+    return api.fetchDocumentBlob(`/admin/verifications/certifications/${certId}/document`);
+  },
+
+  async getSkillsCatalogue(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.category_id) qs.set('category_id', params.category_id);
+    if (params.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api.get(`/admin/skills-catalogue${suffix}`);
+  },
+
+  async getRetakeRequests(status = '') {
+    const suffix = status ? `?status=${encodeURIComponent(status)}` : '';
+    return api.get(`/admin/retake-requests${suffix}`);
+  },
+
+  async reviewRetakeRequest(requestId, decision, reviewNotes = '') {
+    return api.post(`/admin/retake-requests/${requestId}/review`, {
+      decision,
+      review_notes: reviewNotes,
+    });
   },
 };

@@ -32,7 +32,10 @@ The v3 model resolves the statistical collinearity and double-penalty defect of 
 ## 2. Intended Use & Users
 
 ### 2.1 Intended Users
-Workforce managers, project coordinators, and enterprise administrators within the VerifyMesh decentralized workforce management platform.
+VerifyMesh operates across three role-separated user groups:
+- **Workforce Officers** (primary consumers of Stage 2 suitability scores): evaluate pre-qualified applicants, compare advisory rankings, inspect contributing factors, and make final task assignment decisions.
+- **Platform Administrators**: monitor runtime model traceability, SHA-256 integrity, and grouped cross-validation benchmarks in the ML Model Governance dashboard.
+- **Agents**: complete Stage 1 credential verification and competency assessments before applying to eligible tasks (never auto-disqualified by Stage 2).
 
 ### 2.2 Intended Use Cases
 - Ranking pre-qualified candidates who meet all mandatory credential and competency requirements for a specific task.
@@ -85,13 +88,13 @@ where $\beta_0 = +0.5632$ and feature parameters are:
 | Metric | Dummy Baseline | Baseline LR v2 (Collinear) | Corrected LR v3 (Hardened) | Random Forest v3 |
 | :--- | :---: | :---: | :---: | :---: |
 | **ROC-AUC** | $0.5000 \pm 0.0000$ | $0.6776 \pm 0.0184$ | $\mathbf{0.6767 \pm 0.0177}$ | $0.6720 \pm 0.0183$ |
-| **PR-AUC** | $0.8130 \pm 0.0000$ | $0.7572 \pm 0.0174$ | $\mathbf{0.7562 \pm 0.0173}$ | $0.7500 \pm 0.0187$ |
-| **Macro F1 ($\tau=0.60$)** | $0.3850 \pm 0.0000$ | $0.6293 \pm 0.0163$ | $\mathbf{0.6297 \pm 0.0159}$ | $0.6244 \pm 0.0166$ |
-| **Precision ($\tau=0.60$)** | $0.6261 \pm 0.0000$ | $0.7199 \pm 0.0168$ | $\mathbf{0.7252 \pm 0.0168}$ | $0.7167 \pm 0.0174$ |
-| **Recall ($\tau=0.60$)** | $1.0000 \pm 0.0000$ | $0.7377 \pm 0.0244$ | $\mathbf{0.7148 \pm 0.0248}$ | $0.7318 \pm 0.0239$ |
-| **Balanced Acc ($\tau=0.60$)** | $0.5000 \pm 0.0000$ | $0.6285 \pm 0.0159$ | $\mathbf{0.6305 \pm 0.0153}$ | $0.6237 \pm 0.0162$ |
-| **Brier Score** | $0.2341 \pm 0.0000$ | $0.2108 \pm 0.0040$ | $\mathbf{0.2115 \pm 0.0041}$ | $0.2130 \pm 0.0044$ |
-| **10-Bin ECE** | $0.0006 \pm 0.0000$ | $0.0290 \pm 0.0116$ | $\mathbf{0.0317 \pm 0.0119}$ | $0.0349 \pm 0.0125$ |
+| **PR-AUC (Average Precision)** | $0.6261 \pm 0.0006$ | $0.7578 \pm 0.0152$ | $\mathbf{0.7568 \pm 0.0148}$ | $0.7508 \pm 0.0167$ |
+| **Macro F1 ($\tau=0.60$)** | $0.3850 \pm 0.0002$ | $0.6293 \pm 0.0175$ | $\mathbf{0.6297 \pm 0.0169}$ | $0.6244 \pm 0.0196$ |
+| **Precision ($\tau=0.60$)** | $0.6261 \pm 0.0006$ | $0.7199 \pm 0.0130$ | $\mathbf{0.7252 \pm 0.0126}$ | $0.7167 \pm 0.0133$ |
+| **Recall ($\tau=0.60$)** | $1.0000 \pm 0.0000$ | $0.7377 \pm 0.0237$ | $\mathbf{0.7148 \pm 0.0246}$ | $0.7318 \pm 0.0304$ |
+| **Balanced Acc ($\tau=0.60$)** | $0.5000 \pm 0.0000$ | $0.6285 \pm 0.0173$ | $\mathbf{0.6305 \pm 0.0167}$ | $0.6237 \pm 0.0190$ |
+| **Brier Score** | $0.2341 \pm 0.0001$ | $0.2108 \pm 0.0041$ | $\mathbf{0.2115 \pm 0.0039}$ | $0.2130 \pm 0.0042$ |
+| **10-Bin ECE** | $0.0006 \pm 0.0003$ | $0.0290 \pm 0.0094$ | $\mathbf{0.0317 \pm 0.0094}$ | $0.0349 \pm 0.0111$ |
 
 ### 5.2 Out-of-Fold Confusion Matrix ($\tau = 0.60$, $N = 4,675$)
 
@@ -108,6 +111,6 @@ Actual Success (1)       FN = 843                  TP = 2,084
 ## 6. Limitations, Ethical Considerations & Human Oversight
 
 1. **Synthetic Data Disclaimer**: This model was trained on simulated data reflecting parametric assumptions (logistic noise, deterministic log-odds index). It has not been validated on empirical workplace performance. Scores must be interpreted as **model-estimated suitability indices**, not real-world ground-truth probabilities.
-2. **Mandatory Human Oversight**: The platform policy dictates that the model serves exclusively as an advisory assistant to the human administrator. Final task assignment authority remains strictly with the human administrator.
-3. **Auditing and Version Traceability**: Every prediction logged in the database stores `stage2_model_version = "3.0.0"` alongside the raw feature payload to allow retrospective auditability and continuous model monitoring.
+2. **Mandatory Human Oversight**: The platform policy dictates that the model serves exclusively as an advisory assistant to the human **Workforce Officer**. Final task assignment authority remains strictly with the Workforce Officer, and any assignment below $\tau = 0.60$ requires a logged override justification.
+3. **Runtime Traceability**: Live Stage 2 API responses and the Platform Administrator ML Model Governance dashboard expose `model_version = "3.0.0"`, `model_sha256`, the computed 5-feature vector, and factor-level explanations for transparency and auditability. *(Note: Stage 2 inference scores are currently computed on demand during applicant evaluation rather than persisted as rows in `ml_predictions`.)*
 

@@ -17,15 +17,18 @@ class ApiClient {
 
   async request(endpoint, options = {}) {
     const url = `${this.baseUrl}${endpoint}`;
+    const { background = false, headers: customHeaders = {}, ...fetchOptions } = options;
+    const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData;
     const headers = {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...this.getAuthHeader(),
-      ...options.headers,
+      ...(background ? { 'X-Background-Poll': 'true' } : {}),
+      ...customHeaders,
     };
 
     try {
       const response = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         headers,
       });
 
@@ -40,6 +43,17 @@ class ApiClient {
 
       if (!response.ok) {
         const errorMessage = data?.error || data?.message || `Request failed with status ${response.status}`;
+        const isAuthEndpoint = endpoint.startsWith('/auth/login') || endpoint.startsWith('/auth/google') || endpoint.startsWith('/auth/logout');
+        if (response.status === 401 && !isAuthEndpoint && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('verifymesh:session-expired', {
+              detail: {
+                message: errorMessage,
+                code: data?.code || 'SESSION_EXPIRED',
+              },
+            })
+          );
+        }
         const error = new Error(errorMessage);
         error.status = response.status;
         error.data = data;
@@ -91,6 +105,76 @@ class ApiClient {
       method: 'DELETE',
       ...options,
     });
+  }
+
+  uploadWithProgress(method, endpoint, formData, onProgress) {
+    const url = `${this.baseUrl}${endpoint}`;
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, url, true);
+      const authHeaders = this.getAuthHeader();
+      Object.entries(authHeaders).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+
+      if (xhr.upload && typeof onProgress === 'function') {
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            onProgress(Math.round((evt.loaded / evt.total) * 100));
+          }
+        };
+      }
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = { message: xhr.responseText };
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          const err = new Error(data?.error || data?.message || `Upload failed (${xhr.status})`);
+          err.status = xhr.status;
+          err.data = data;
+          reject(err);
+        }
+      };
+
+      xhr.onerror = () => {
+        const netErr = new Error('Unable to connect to VerifyMesh server during upload.');
+        netErr.status = 503;
+        reject(netErr);
+      };
+
+      xhr.send(formData);
+    });
+  }
+
+  async fetchDocumentBlob(endpoint) {
+    const url = `${this.baseUrl}${endpoint}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        ...this.getAuthHeader(),
+      },
+    });
+    if (!response.ok) {
+      let msg = `Unable to load document (${response.status})`;
+      try {
+        const errData = await response.json();
+        msg = errData?.error || errData?.message || msg;
+      } catch {
+        // ignore non-JSON
+      }
+      const err = new Error(msg);
+      err.status = response.status;
+      throw err;
+    }
+    const blob = await response.blob();
+    return {
+      blob,
+      contentType: response.headers.get('content-type') || 'application/octet-stream',
+    };
   }
 }
 

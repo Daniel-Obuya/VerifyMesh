@@ -13,7 +13,12 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 
 from backend.config import Config
-from backend.auth_routes import decode_auth_token
+from backend.auth_routes import authenticate_request
+from backend.session_manager import (
+    list_all_sessions_admin,
+    revoke_session,
+    revoke_all_user_sessions,
+)
 from backend.db import (
     get_mysql_connection,
     serialize_sql_row,
@@ -31,51 +36,19 @@ platform_admin_bp = Blueprint("platform_admin", __name__, url_prefix="/api/platf
 
 def get_authenticated_platform_admin():
     """
-    Verify the Bearer token, check active account status, and strictly enforce
+    Verify the Bearer token, server-side session, active account status, and strictly enforce
     the Platform Administrator or Administrator role against live MySQL.
     Returns (user_id, role, None) on success.
     Returns (None, None, (response, http_code)) on failure.
     """
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return None, None, (
-            jsonify({"success": False, "error": "Authorization token required."}), 401
-        )
-    token = auth_header[len("Bearer "):].strip()
-    payload = decode_auth_token(token)
-    if not payload:
-        return None, None, (
-            jsonify({"success": False, "error": "Invalid or expired token."}), 401
-        )
-
-    user_id = payload.get("uid")
-    if not user_id:
-        return None, None, (
-            jsonify({"success": False, "error": "Malformed token: missing user id."}), 401
-        )
-
-    user, db_err = find_user_by_id(user_id)
-    if db_err:
-        return None, None, (
-            jsonify({"success": False, "error": "Database service is currently unavailable."}), 503
-        )
-    if not user:
-        return None, None, (
-            jsonify({"success": False, "error": "User account no longer exists or session is invalid."}), 401
-        )
-
-    if not user.get("is_active", True):
-        return None, None, (
-            jsonify({"success": False, "error": "Account is inactive or suspended. Please contact your administrator."}), 403
-        )
-
-    canonical_role = normalize_role(user.get("role", ""))
-    if canonical_role not in ("Platform Administrator", "PLATFORM_ADMIN", "Administrator", "ADMIN"):
-        return None, None, (
-            jsonify({"success": False, "error": "Access denied: Platform Administrator privileges required."}), 403
-        )
-
-    return user_id, canonical_role, None
+    user, canonical_role, _session, err = authenticate_request(
+        allowed_roles=("Platform Administrator", "PLATFORM_ADMIN", "Administrator", "ADMIN"),
+        touch=True,
+        forbidden_message="Access denied: Platform Administrator privileges required.",
+    )
+    if err:
+        return None, None, err
+    return user["id"], canonical_role, None
 
 
 # =====================================================================
@@ -548,6 +521,11 @@ def platform_update_user_role(target_user_id):
             )
 
         conn.commit()
+        if old_role != new_role:
+            try:
+                revoke_all_user_sessions(target_user_id, admin_id, reason="ROLE_CHANGED")
+            except Exception as rev_err:
+                logger.warning(f"Failed to revoke sessions after role change for user {target_user_id}: {rev_err}")
         return jsonify({
             "success": True,
             "message": f"Successfully updated role for {target_user['email']} from {old_role} to {new_role}."
@@ -612,9 +590,16 @@ def platform_update_user_status(target_user_id):
             )
 
         conn.commit()
+        revoked_sessions = 0
+        if not is_active:
+            try:
+                revoked_sessions = revoke_all_user_sessions(target_user_id, admin_id, reason="ACCOUNT_SUSPENDED")
+            except Exception as rev_err:
+                logger.warning(f"Failed to revoke sessions on suspension for user {target_user_id}: {rev_err}")
         return jsonify({
             "success": True,
-            "message": f"User account {target_user['email']} has been {'activated' if is_active else 'suspended'}."
+            "message": f"User account {target_user['email']} has been {'activated' if is_active else 'suspended'}.",
+            "revoked_sessions": revoked_sessions,
         }), 200
     except Exception as e:
         conn.rollback()
@@ -985,4 +970,182 @@ def platform_ml_governance():
             }
         }
     }), 200
+
+
+# =====================================================================
+# PLATFORM ADMIN SESSION MANAGEMENT & MONITORING
+# =====================================================================
+
+@platform_admin_bp.route("/sessions", methods=["GET"])
+def platform_list_sessions():
+    """List platform-wide sessions with search, role/status filters, and suspicious/long-lived flags."""
+    user, _role, session_data, err = authenticate_request(
+        allowed_roles=("Platform Administrator", "PLATFORM_ADMIN", "Administrator", "ADMIN"),
+        touch=True,
+        forbidden_message="Access denied: Platform Administrator privileges required.",
+    )
+    if err:
+        return err
+
+    search = request.args.get("search", "").strip()
+    role_filter = request.args.get("role", "ALL").strip()
+    status_filter = request.args.get("status", "ACTIVE").strip()
+    page = max(1, int(request.args.get("page", 1)))
+    per_page = min(100, max(5, int(request.args.get("per_page", 25))))
+
+    data = list_all_sessions_admin(
+        search=search,
+        role_filter=role_filter,
+        status_filter=status_filter,
+        page=page,
+        per_page=per_page,
+        current_session_id=session_data["session_id"],
+    )
+    return jsonify({"success": True, "data": data}), 200
+
+
+@platform_admin_bp.route("/sessions/<string:target_session_id>/revoke", methods=["POST"])
+def platform_revoke_single_session(target_session_id):
+    """Revoke an individual user session across the platform (Platform Admin only)."""
+    user, _role, session_data, err = authenticate_request(
+        allowed_roles=("Platform Administrator", "PLATFORM_ADMIN", "Administrator", "ADMIN"),
+        touch=True,
+        forbidden_message="Access denied: Platform Administrator privileges required.",
+    )
+    if err:
+        return err
+
+    if target_session_id == session_data["session_id"]:
+        return jsonify({
+            "success": False,
+            "error": "Use Log Out to end your own current session."
+        }), 400
+
+    body = request.get_json(silent=True) or {}
+    reason = (body.get("reason") or "PLATFORM_ADMIN_REVOKED").strip()
+    try:
+        res = revoke_session(target_session_id, user["id"], reason=reason)
+        return jsonify({"success": True, "message": "Session revoked.", "data": res}), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 404
+    except Exception as e:
+        logger.error(f"Error revoking session {target_session_id}: {e}")
+        return jsonify({"success": False, "error": "Failed to revoke session."}), 500
+
+
+@platform_admin_bp.route("/users/<int:target_user_id>/sessions/revoke-all", methods=["POST"])
+def platform_revoke_user_sessions(target_user_id):
+    """Revoke all active sessions belonging to a specific account (Platform Admin only)."""
+    user, _role, session_data, err = authenticate_request(
+        allowed_roles=("Platform Administrator", "PLATFORM_ADMIN", "Administrator", "ADMIN"),
+        touch=True,
+        forbidden_message="Access denied: Platform Administrator privileges required.",
+    )
+    if err:
+        return err
+
+    if user["id"] == target_user_id:
+        revoked_count = revoke_all_user_sessions(
+            target_user_id,
+            user["id"],
+            except_session_id=session_data["session_id"],
+            reason="PLATFORM_ADMIN_REVOKED_OTHER_SESSIONS",
+        )
+    else:
+        revoked_count = revoke_all_user_sessions(
+            target_user_id,
+            user["id"],
+            reason="PLATFORM_ADMIN_ACCOUNT_REVOKE_ALL",
+        )
+    return jsonify({
+        "success": True,
+        "message": f"Revoked {revoked_count} active session(s).",
+        "revoked_count": revoked_count,
+    }), 200
+
+
+@platform_admin_bp.route("/credentials/governance", methods=["GET"])
+def platform_credential_governance():
+    """Return credential verification and document upload governance statistics and history."""
+    admin_user, _role, err = get_authenticated_platform_admin()
+    if err:
+        return err
+
+    days = request.args.get("days", 30, type=int)
+    days = max(1, min(365, days))
+    from backend.skills_and_docs import get_platform_admin_credential_governance
+    data = get_platform_admin_credential_governance(days=days)
+    return jsonify({"success": True, "data": data}), 200
+
+
+@platform_admin_bp.route("/skills", methods=["GET"])
+def platform_list_skills_governance():
+    """Return full skills catalogue (including inactive) and agent skill/category distribution."""
+    admin_user, _role, err = get_authenticated_platform_admin()
+    if err:
+        return err
+
+    from backend.skills_and_docs import (
+        get_skills_catalogue,
+        get_platform_admin_skills_governance,
+    )
+    from backend.db import get_mysql_connection, serialize_sql_row
+
+    catalogue = get_skills_catalogue(include_inactive=True)
+    governance = get_platform_admin_skills_governance()
+    categories = []
+    conn = get_mysql_connection()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT category_id, category_name, description FROM categories ORDER BY category_name ASC")
+                categories = [serialize_sql_row(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "catalogue": catalogue,
+            "categories": categories,
+            "governance": governance,
+        },
+    }), 200
+
+
+@platform_admin_bp.route("/skills", methods=["POST"])
+def platform_create_skill():
+    """Create a new standardised skill in the central catalogue."""
+    admin_user, _role, err = get_authenticated_platform_admin()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    from backend.skills_and_docs import create_skill_catalogue_entry
+    try:
+        created = create_skill_catalogue_entry(admin_user, payload)
+        return jsonify({"success": True, "message": "Skill created.", "data": created}), 201
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to create skill: {str(e)}"}), 500
+
+
+@platform_admin_bp.route("/skills/<int:skill_id>", methods=["PUT"])
+def platform_update_skill(skill_id):
+    """Update or activate/deactivate a skill in the central catalogue."""
+    admin_user, _role, err = get_authenticated_platform_admin()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    from backend.skills_and_docs import update_skill_catalogue_entry
+    try:
+        update_skill_catalogue_entry(admin_user, skill_id, payload)
+        return jsonify({"success": True, "message": "Skill updated."}), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Failed to update skill: {str(e)}"}), 500
+
 

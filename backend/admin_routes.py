@@ -1,6 +1,6 @@
 import logging
 from flask import Blueprint, request, jsonify
-from backend.auth_routes import decode_auth_token
+from backend.auth_routes import authenticate_request
 from backend.db import (
     normalize_role,
     find_user_by_id,
@@ -17,6 +17,9 @@ from backend.db import (
     get_task_applicants,
     update_task_application_status,
     assign_task_application,
+    unassign_task_application,
+    schedule_application_live_check,
+    complete_application_live_check,
     get_admin_assessments,
     get_admin_reviews,
     get_admin_review_detail,
@@ -40,51 +43,18 @@ admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
 def get_authenticated_admin():
     """
-    Verify the Bearer token, check active account status, and enforce
-    the Administrator role against the live MySQL database on every request.
+    Verify the Bearer token, server-side session, active account status, and enforce
+    the Workforce Officer / Administrator role against the live MySQL database on every request.
     Returns (user_id, role, None) on success.
     Returns (None, None, (response, http_code)) on failure.
     """
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return None, None, (
-            jsonify({"success": False, "error": "Authorization token required."}), 401
-        )
-    token = auth_header[len("Bearer "):].strip()
-    payload = decode_auth_token(token)
-    if not payload:
-        return None, None, (
-            jsonify({"success": False, "error": "Invalid or expired token."}), 401
-        )
-
-    user_id = payload.get("uid")
-    if not user_id:
-        return None, None, (
-            jsonify({"success": False, "error": "Malformed token: missing user id."}), 401
-        )
-
-    user, db_err = find_user_by_id(user_id)
-    if db_err:
-        return None, None, (
-            jsonify({"success": False, "error": "Database service is currently unavailable."}), 503
-        )
-    if not user:
-        return None, None, (
-            jsonify({"success": False, "error": "User account no longer exists or session is invalid."}), 401
-        )
-
-    if not user.get("is_active", True):
-        return None, None, (
-            jsonify({"success": False, "error": "Account is inactive or suspended. Please contact your administrator."}), 403
-        )
-
-    canonical_role = normalize_role(user.get("role", ""))
-    if canonical_role not in ("Administrator", "ADMIN", "Workforce Officer", "WORKFORCE_OFFICER", "Platform Administrator", "PLATFORM_ADMIN"):
-        return None, None, (
-            jsonify({"success": False, "error": "Workforce Officer or Administrator role required."}), 403
-        )
-
-    return user_id, canonical_role, None
+    user, canonical_role, _session, err = authenticate_request(
+        allowed_roles=("Administrator", "ADMIN", "Workforce Officer", "WORKFORCE_OFFICER", "Platform Administrator", "PLATFORM_ADMIN"),
+        touch=True,
+    )
+    if err:
+        return None, None, err
+    return user["id"], canonical_role, None
 
 
 # =====================================================================
@@ -331,7 +301,8 @@ def admin_delete_task(task_id):
             "message": f"Task {task_id} deleted successfully."
         }), 200
     except ValueError as ve:
-        return jsonify({"success": False, "error": str(ve)}), 404
+        code = 404 if "not found" in str(ve).lower() else 400
+        return jsonify({"success": False, "error": str(ve)}), code
     except Exception as e:
         logger.error(f"Error deleting task {task_id}: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -382,6 +353,29 @@ def admin_assign_task_application(application_id):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@admin_bp.route("/applications/<int:application_id>/unassign", methods=["POST"])
+def admin_unassign_task_application(application_id):
+    """Cancel an assignment for a task application and reopen task to ACTIVE if positions remain."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    try:
+        body = request.get_json(silent=True) or {}
+        reason = body.get("reason")
+        res = unassign_task_application(application_id, admin_user_id=user_id, reason=reason)
+        return jsonify({
+            "success": True,
+            "message": "Assignment cancelled. Application returned to Shortlisted.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error cancelling assignment for application {application_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @admin_bp.route("/applications/<int:application_id>/status", methods=["POST"])
 def admin_update_application_status(application_id):
     """Update status of an application (e.g., Shortlisted, Under Review, Rejected)."""
@@ -406,6 +400,68 @@ def admin_update_application_status(application_id):
         return jsonify({"success": False, "error": str(ve)}), 400
     except Exception as e:
         logger.error(f"Error updating application {application_id} status: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/applications/<int:application_id>/schedule-live-check", methods=["POST"])
+def admin_schedule_live_check(application_id):
+    """Schedule an optional Post-Shortlist Live Verification check for an applicant."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    scheduled_at = data.get("scheduled_at")
+    meeting_url = data.get("meeting_url")
+    notes = data.get("notes")
+
+    try:
+        res = schedule_application_live_check(
+            application_id,
+            scheduled_at=scheduled_at,
+            meeting_url=meeting_url,
+            notes=notes,
+            admin_user_id=user_id,
+        )
+        return jsonify({
+            "success": True,
+            "message": "Live verification check scheduled.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error scheduling live check for application {application_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/applications/<int:application_id>/complete-live-check", methods=["POST"])
+def admin_complete_live_check(application_id):
+    """Record the outcome ('PASSED' or 'FAILED') of a Post-Shortlist Live Verification check."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    outcome = (data.get("outcome") or "").upper()
+    notes = data.get("notes")
+
+    try:
+        res = complete_application_live_check(
+            application_id,
+            outcome=outcome,
+            notes=notes,
+            admin_user_id=user_id,
+        )
+        return jsonify({
+            "success": True,
+            "message": f"Live verification marked as {outcome}.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error completing live check for application {application_id}: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -601,6 +657,61 @@ def admin_verifications():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@admin_bp.route("/verifications/certifications/<int:cert_id>/document", methods=["GET"])
+def admin_view_certification_document(cert_id):
+    """Serve an uploaded certificate document to an authorized Workforce Officer for verification."""
+    admin_user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    from flask import send_file
+    from backend.skills_and_docs import get_certificate_document_record
+    from backend.file_security import resolve_certificate_file_path, sanitize_display_filename
+    from backend.db import log_audit_event
+
+    rec = get_certificate_document_record(cert_id)
+    if not rec:
+        return jsonify({"success": False, "error": "Certification record not found"}), 404
+    if not rec.get("document_storage_key"):
+        return jsonify({"success": False, "error": "No supporting document uploaded for this certification."}), 404
+
+    file_path = resolve_certificate_file_path(rec["document_storage_key"])
+    if not file_path:
+        return jsonify({"success": False, "error": "Document file unavailable on server."}), 404
+
+    log_audit_event(
+        admin_user_id,
+        "CERTIFICATION_DOCUMENT_VIEWED",
+        "agent_certifications",
+        cert_id,
+        "Workforce Officer inspected supporting certificate document",
+    )
+
+    resp = send_file(
+        str(file_path),
+        mimetype=rec.get("document_mime_type") or "application/octet-stream",
+        as_attachment=False,
+        download_name=sanitize_display_filename(rec.get("document_original_name")),
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@admin_bp.route("/skills-catalogue", methods=["GET"])
+def admin_skills_catalogue():
+    """Return active skills catalogue for Workforce Officer task creation and applicant review."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    from backend.skills_and_docs import get_skills_catalogue
+    category_id = request.args.get("category_id")
+    search = request.args.get("search")
+    skills = get_skills_catalogue(include_inactive=False, category_id=category_id, search=search)
+    return jsonify({"success": True, "data": skills}), 200
+
+
 @admin_bp.route("/verifications/certifications/<int:cert_id>/review", methods=["POST"])
 def admin_review_certification(cert_id):
     """Approve or reject a submitted agent certification."""
@@ -723,5 +834,45 @@ def admin_get_agent_assessment_history(agent_id):
     except Exception as e:
         logger.error(f"Error fetching assessment history: {e}")
         return jsonify({"success": False, "error": f"Failed to fetch assessment history: {str(e)}"}), 500
+
+
+@admin_bp.route("/retake-requests", methods=["GET"])
+def admin_list_retake_requests():
+    """List agent assessment retake requests for Workforce Officer review."""
+    _admin_user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    from backend.retake_requests import get_admin_retake_requests
+    status_filter = request.args.get("status")
+    rows = get_admin_retake_requests(status_filter=status_filter)
+    return jsonify({"success": True, "data": rows}), 200
+
+
+@admin_bp.route("/retake-requests/<int:request_id>/review", methods=["POST"])
+def admin_review_retake_request(request_id):
+    """Approve (+1 attempt) or deny an agent's assessment retake request."""
+    admin_user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    payload = request.get_json(silent=True) or {}
+    decision = payload.get("decision")
+    review_notes = payload.get("review_notes")
+
+    from backend.retake_requests import review_retake_request
+    try:
+        res = review_retake_request(admin_user_id, request_id, decision, review_notes=review_notes)
+        return jsonify({
+            "success": True,
+            "message": f"Retake request {res['status'].lower()} successfully.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error reviewing retake request {request_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
 
 

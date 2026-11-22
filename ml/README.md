@@ -26,10 +26,12 @@ ml/
 │   ├── VerifyMesh_Task_Suitability_Experiment.ipynb              # Reconstructed & executed Phases 0–3 notebook
 │   └── VerifyMesh_Task_Suitability_Experiment_legacy_colab_backup.ipynb  # Backup of original Colab notebook
 ├── models/
-│   ├── verifymesh_stage2_suitability_pipeline_v2.joblib          # Final Phase 3 Stage 2 LR pipeline
+│   ├── verifymesh_stage2_suitability_pipeline_v3.joblib          # Active Phase 5 Stage 2 LR v3 pipeline
+│   ├── verifymesh_stage2_suitability_pipeline_v2.joblib          # Preserved Phase 3 Stage 2 LR v2 pipeline
 │   └── verifymesh_final_optimized_pipeline.joblib                # Preserved legacy 28-feature RF pipeline
 ├── metadata/
-│   ├── verifymesh_stage2_metadata_v2.json                        # Final Phase 3 Stage 2 metadata & schema
+│   ├── verifymesh_stage2_metadata_v3.json                        # Active Stage 2 LR v3 metadata, CV metrics & schema
+│   ├── verifymesh_stage2_metadata_v2.json                        # Preserved Phase 3 Stage 2 metadata & schema
 │   └── verifymesh_threshold_metadata.json                        # Preserved legacy threshold metadata (0.61)
 └── experiments/
     ├── task_specific_synthetic_data/                             # Scenario A (Original Balanced Compensatory)
@@ -41,12 +43,15 @@ ml/
     │   ├── data_dictionary.md                                    # Column definitions
     │   ├── simulation_methodology.md                             # Mathematical specification of generator
     │   └── dataset_validation_report.md                          # Initial dataset validation report
-    └── stage2_refinement/                                        # Phases 1–3 Controlled Refinement Benchmarks
+    └── stage2_refinement/                                        # Phases 1–5 Controlled Refinement Benchmarks
         ├── scenario_b_data/                                      # Scenario B (Strict Bottleneck / Weakest-Link)
         │   ├── synthetic_applicants.csv                          # 3,200 applicants
         │   ├── synthetic_tasks.csv                               # 30 tasks across 5 categories
         │   ├── synthetic_applicant_task_pairs.csv                # 24,000 evaluated pairs (42 columns)
-        │   └── task_suitability_training.csv                     # 4,675 Stage 1-eligible pairs (35 columns)
+        │   ├── task_suitability_training.csv                     # 4,675 Stage 1-eligible pairs (v2)
+        │   └── task_suitability_training_v3.csv                  # 4,675 Stage 1-eligible pairs (v3 schema)
+        ├── train_and_serialize_stage2_v3.py                      # Phase 5 v3 benchmark, calibration & serialization
+        ├── phase5_model_benchmark_results.csv                    # Phase 5 25-fold grouped CV benchmark table
         ├── run_phase1_benchmark.py                               # Phase 1: Applicant-grouped CV model benchmark
         ├── phase1_benchmark_summary.csv                          # Phase 1 aggregated 25-fold metrics
         ├── phase1_fold_details.csv                               # Phase 1 per-fold metrics
@@ -74,28 +79,28 @@ Shared feature engineering and inference utilities live in the repository's `src
 
 ---
 
-## 3. Final Selected Stage 2 Model Summary (`VerifyMesh_Stage2_Suitability_LR_v2`)
+## 3. Active Selected Stage 2 Model Summary (`VerifyMesh_Stage2_Suitability_LR_v3`)
 
-- **Algorithm:** Uncalibrated L2-regularized Logistic Regression (`StandardScaler` + `LogisticRegression(C=0.5, penalty='l2', solver='lbfgs', max_iter=1000, random_state=42)`).
-- **Training Dataset:** Scenario B (`ml/experiments/stage2_refinement/scenario_b_data/task_suitability_training.csv`, $N = 4,675$ Stage 1-eligible pairs across $1,924$ unique applicants and $30$ tasks).
-- **Engineered Features:**
-  1. `weighted_skill_margin`: Category-weighted competency surplus across communication, product knowledge, sales, and customer support.
-  2. `min_skill_margin`: Minimum individual competency margin across all 5 skill dimensions.
-  3. `weakest_link_deficit`: $\min(0.0, \text{min\_skill\_margin})$ (isolates sub-threshold competency deficits).
-  4. `exp_surplus_tanh`: $\tanh(\text{experience\_surplus\_months} / 12.0)$ (diminishing returns on excess experience).
-  5. `difficulty_tier`: Ordinal task difficulty ($1.0=$ Low, $2.0=$ Medium, $3.0=$ High).
-  - *Note on 6th Feature (`cert_satisfied`):* The pre-update `.joblib` artifact currently on disk (`SHA-256: 70dc562e...`) includes `cert_satisfied` as a 6th column. Because Stage 1 enforces `cert_satisfied == 1.0` for 100% of eligible pairs, its standardized weight is `0.000000`, making the 6-feature artifact and 5-feature `LR_5Feat_NoCert` pipeline mathematically identical (`max_abs_diff <= 4.44e-16`).
+- **Algorithm:** Uncalibrated L2-regularized Logistic Regression (`ColumnTransformer(StandardScaler)` + `LogisticRegression(C=0.5, penalty='l2', solver='lbfgs', max_iter=1000)`). Selected over Random Forest v3 because it achieved higher ROC-AUC, better probability calibration (Brier Score & Log-Loss), and directly interpretable additive feature weights.
+- **Artifact:** `ml/models/verifymesh_stage2_suitability_pipeline_v3.joblib` (SHA-256: `2897f781217895e6d7b285769132022e943e4ed9925e50a4e92938febc30f745`).
+- **Training Dataset:** Scenario B (`ml/experiments/stage2_refinement/scenario_b_data/task_suitability_training_v3.csv`, $N = 4,675$ Stage 1-eligible pairs across $1,924$ unique applicants and $30$ tasks; `62.61%` positive prevalence).
+- **Engineered Features (5 Non-Redundant Features in `STAGE2_V3_FEATURES`):**
+  1. `weighted_skill_margin`: Category-weighted competency surplus across communication, product knowledge, sales, and customer support relative to task cutoffs.
+  2. `min_skill_margin`: Smallest individual competency margin across required topics and overall assessment pass mark (bottleneck depth).
+  3. `deficit_competencies_ratio`: Proportion of required competencies below passing cutoff (`[0.0, 1.0]`, breadth of deficit; replaced the collinear v2 `weakest_link_deficit`, reducing `min_skill_margin` VIF from `4.374` to `2.982`).
+  4. `exp_surplus_tanh`: $\tanh((\text{task\_relevant\_exp} - \text{task\_min\_exp}) / 12.0)$ in `[-1.0, 1.0]`.
+  5. `difficulty_tier`: Ordinal task complexity tier ($1.0 =$ Low, $2.0 =$ Medium, $3.0 =$ High).
 - **Held-Out Applicant-Grouped Cross-Validation Performance (`5 Seeds × 5 Folds = 25 Outer Folds` on Scenario B):**
-  - **ROC-AUC:** `0.6772 ± 0.0203` (`91.2%` of the `0.7427` noiseless Oracle ceiling)
-  - **Brier Score:** `0.2110 ± 0.0042`
-  - **Log-Loss:** `0.6110 ± 0.0098`
-  - **10-Bin ECE:** `0.0298 ± 0.0117`
-  - **Operational Advisory Threshold ($\tau = 0.60$, selected via inner-fold CV with `Positive Precision >= 0.68`):**
-    - **Accuracy:** `65.54% ± 1.29%` (`67.23% ± 1.07%` at $\tau = 0.50$)
-    - **Balanced Accuracy:** `62.79% ± 1.38%`
-    - **Positive Precision / Recall / F1:** `71.96%` / `73.71%` / `0.7280`
-    - **Failure Recall (Class 0):** `51.87% ± 2.83%`
-    - **Macro F1:** `0.6287 ± 0.0138`
+  - **ROC-AUC:** `0.6767 ± 0.0177` (`Dummy_Majority = 0.5000`; `Random_Forest_v3 = 0.6720 ± 0.0183`)
+  - **PR-AUC (`average_precision_score`):** `0.7568 ± 0.0148` (`Dummy_Majority = 0.6261`; `Random_Forest_v3 = 0.7508 ± 0.0167`)
+  - **Brier Score:** `0.2115 ± 0.0039` (`Dummy_Majority = 0.2341`; `Random_Forest_v3 = 0.2130`)
+  - **Log-Loss:** `0.6123 ± 0.0089` (`Dummy_Majority = 0.6610`; `Random_Forest_v3 = 0.6158`)
+  - **10-Bin ECE:** `0.0317 ± 0.0094` (`Random_Forest_v3 = 0.0349`)
+  - **Operational Advisory Threshold ($\tau = 0.60$, `Positive Precision >= 0.68` objective):**
+    - **Accuracy:** `65.18% ± 1.69%` (`67.25% ± 1.15%` at $\tau = 0.50$)
+    - **Balanced Accuracy:** `63.05% ± 1.67%` (`60.22%` at $\tau = 0.50$)
+    - **Positive Precision / Recall / F1:** `72.52%` / `71.48%` / `0.7198`
+    - **Macro F1:** `0.6297 ± 0.0169` (`Dummy_Majority = 0.3850`; `Random_Forest_v3 = 0.6244`)
 
 ---
 

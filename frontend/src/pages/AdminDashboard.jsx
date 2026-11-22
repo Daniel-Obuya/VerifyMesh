@@ -32,7 +32,8 @@ import {
   Users,
   XCircle,
   BrainCircuit,
-  Shield
+  Shield,
+  Video
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BrandLogo } from '../components/auth/BrandLogo';
@@ -40,6 +41,8 @@ import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
 import { Alert } from '../components/ui/Alert';
 import { adminService } from '../services/adminService';
+import { ActiveSessionsPanel } from '../components/common/ActiveSessionsPanel';
+import { ChangePasswordPanel } from '../components/common/ChangePasswordPanel';
 
 export const AdminDashboard = () => {
   const { user, logout } = useAuth();
@@ -81,7 +84,7 @@ export const AdminDashboard = () => {
 
   const [taskSearch, setTaskSearch] = useState('');
   const [taskCategoryFilter, setTaskCategoryFilter] = useState('ALL');
-  const [taskStatusFilter, setTaskStatusFilter] = useState('ACTIVE');
+  const [taskStatusFilter, setTaskStatusFilter] = useState('ALL');
 
   const [assessmentSearch, setAssessmentSearch] = useState('');
   const [assessmentResultFilter, setAssessmentResultFilter] = useState('ALL');
@@ -142,6 +145,16 @@ export const AdminDashboard = () => {
     applicant: null,
     overrideReason: '',
   });
+  const [liveCheckForm, setLiveCheckForm] = useState({
+    applicationId: null,
+    scheduledAt: '',
+    meetingUrl: '',
+    notes: '',
+  });
+  const [liveCheckOutcomeNotes, setLiveCheckOutcomeNotes] = useState({});
+  const [isMySessionsOpen, setIsMySessionsOpen] = useState(false);
+  const [expandedTaskDescriptions, setExpandedTaskDescriptions] = useState({});
+  const [taskToCancel, setTaskToCancel] = useState(null);
 
   const toggleCompetencyBreakdown = (appId) => {
     setExpandedCompetencies(prev => ({ ...prev, [appId]: !prev[appId] }));
@@ -152,14 +165,15 @@ export const AdminDashboard = () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [overviewRes, agentsRes, tasksRes, metaRes, assessmentsRes, reviewsRes, verifsRes] = await Promise.all([
+      const [overviewRes, agentsRes, tasksRes, metaRes, assessmentsRes, reviewsRes, verifsRes, retakesRes] = await Promise.all([
         adminService.getOverview().catch(() => null),
         adminService.getAgents().catch(() => null),
         adminService.getTasks().catch(() => null),
         adminService.getTaskMetadata().catch(() => null),
         adminService.getAssessments().catch(() => null),
         adminService.getReviews().catch(() => null),
-        adminService.getPendingVerifications().catch(() => null)
+        adminService.getPendingVerifications().catch(() => null),
+        adminService.getRetakeRequests().catch(() => null)
       ]);
 
       if (overviewRes?.data) setOverviewData(overviewRes.data);
@@ -169,6 +183,7 @@ export const AdminDashboard = () => {
       if (assessmentsRes?.data) setAssessmentsList(assessmentsRes.data);
       if (reviewsRes?.data) setReviewsList(reviewsRes.data);
       if (verifsRes?.data) setVerificationsData(verifsRes.data);
+      if (retakesRes?.data) setRetakeRequests(retakesRes.data);
     } catch (err) {
       setError('Failed to load dashboard data. Please check connection and server status.');
     } finally {
@@ -190,7 +205,35 @@ export const AdminDashboard = () => {
     navigate('/login');
   };
 
+  const [retakeRequests, setRetakeRequests] = useState([]);
+  const [retakeReviewModal, setRetakeReviewModal] = useState({ isOpen: false, request: null, decision: 'DENIED', notes: '' });
+
   // Verification Review Action Handlers
+  const handleReviewRetake = async (requestId, decision, notes = '') => {
+    setIsReviewingAction(true);
+    try {
+      const res = await adminService.reviewRetakeRequest(requestId, decision, notes);
+      showToast(res?.message || `Retake request ${decision.toLowerCase()}.`);
+      setRetakeReviewModal({ isOpen: false, request: null, decision: 'DENIED', notes: '' });
+      await fetchData();
+    } catch (err) {
+      showToast(err?.message || err?.response?.data?.error || 'Failed to process retake request.');
+    } finally {
+      setIsReviewingAction(false);
+    }
+  };
+
+  const handleInspectCertDocument = async (certId) => {
+    try {
+      const { blob } = await adminService.fetchCertificateDocument(certId);
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      showToast(err?.message || 'Unable to open certificate document.');
+    }
+  };
+
   const handleApproveCertification = async (certId) => {
     setIsReviewingAction(true);
     try {
@@ -268,7 +311,8 @@ export const AdminDashboard = () => {
 
   const pendingCertsCount = verificationsData.certifications?.length ?? overviewData?.pending_certifications ?? 0;
   const pendingExpsCount = verificationsData.experiences?.length ?? overviewData?.pending_experiences ?? 0;
-  const pendingVerificationsCount = pendingCertsCount + pendingExpsCount;
+  const pendingRetakeRequestsCount = retakeRequests.filter(r => r.status === 'PENDING').length;
+  const pendingVerificationsCount = pendingCertsCount + pendingExpsCount + pendingRetakeRequestsCount;
 
   const pendingReviewsCount = overviewData?.pending_reviews ?? reviewsList.filter(r => r.review_status === 'PENDING').length;
   const totalAssessments = overviewData?.total_assessments ?? assessmentsList.length;
@@ -314,10 +358,10 @@ export const AdminDashboard = () => {
         return 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40';
       case 'DRAFT':
         return 'bg-amber-950/60 text-amber-300 border-amber-500/40';
-      case 'INACTIVE':
-        return 'bg-slate-900/60 text-slate-400 border-slate-700/50';
-      case 'COMPLETED':
+      case 'IN_PROGRESS':
         return 'bg-blue-950/60 text-blue-300 border-blue-500/40';
+      case 'CANCELLED':
+        return 'bg-rose-950/60 text-rose-300 border-rose-500/40';
       default:
         return 'bg-slate-900/60 text-slate-300 border-slate-700/50';
     }
@@ -348,15 +392,21 @@ export const AdminDashboard = () => {
     navigate(`/workforce/tasks/${task.task_id}/edit`);
   };
 
-  const handleToggleTaskStatus = async (task) => {
-    const newStatus = task.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  const handleToggleTaskStatus = async (task, confirmedCancel = false) => {
+    const isCancelling = task.status === 'ACTIVE' || task.status === 'IN_PROGRESS';
+    if (isCancelling && !confirmedCancel) {
+      setTaskToCancel(task);
+      return;
+    }
+    const newStatus = isCancelling ? 'CANCELLED' : 'ACTIVE';
     try {
       await adminService.setTaskStatus(task.task_id, newStatus);
       showToast(
-        newStatus === 'INACTIVE'
-          ? `Task "${task.task_name}" deactivated and removed from active view.`
-          : `Task "${task.task_name}" activated.`
+        newStatus === 'CANCELLED'
+          ? `Task "${task.task_name}" cancelled.`
+          : `Task "${task.task_name}" published as ACTIVE.`
       );
+      setTaskToCancel(null);
       const tasksRes = await adminService.getTasks();
       if (tasksRes?.data) setTasksList(tasksRes.data);
     } catch (err) {
@@ -428,6 +478,18 @@ export const AdminDashboard = () => {
       if (res?.success) {
         showToast(overrideReason ? 'Task assigned with administrative override logged.' : 'Task successfully assigned to applicant!');
         setAssignWarningModal({ isOpen: false, applicant: null, overrideReason: '' });
+        if (res?.data?.task_status) {
+          setSelectedTaskForApplicants(prev =>
+            prev
+              ? {
+                  ...prev,
+                  status: res.data.task_status,
+                  assigned_count: res.data.assigned_count,
+                  remaining_positions: res.data.remaining_positions,
+                }
+              : prev
+          );
+        }
         const appsRes = await adminService.getTaskApplicants(selectedTaskForApplicants.task_id);
         if (appsRes?.data) setTaskApplicants(appsRes.data);
         const tasksRes = await adminService.getTasks();
@@ -436,6 +498,37 @@ export const AdminDashboard = () => {
     } catch (err) {
       console.error('Error assigning task:', err);
       showToast(err?.response?.data?.error || err.message || 'Failed to assign task.');
+    } finally {
+      setIsActionProcessing(false);
+    }
+  };
+
+  const handleUnassignTask = async (applicationId) => {
+    setIsActionProcessing(true);
+    try {
+      const res = await adminService.unassignTaskApplication(applicationId, 'Authorised reassignment by Workforce Officer');
+      if (res?.success) {
+        showToast('Assignment cancelled. Position reopened.');
+        if (res?.data?.task_status) {
+          setSelectedTaskForApplicants(prev =>
+            prev
+              ? {
+                  ...prev,
+                  status: res.data.task_status,
+                  assigned_count: res.data.assigned_count,
+                  remaining_positions: res.data.remaining_positions,
+                }
+              : prev
+          );
+        }
+        const appsRes = await adminService.getTaskApplicants(selectedTaskForApplicants.task_id);
+        if (appsRes?.data) setTaskApplicants(appsRes.data);
+        const tasksRes = await adminService.getTasks();
+        if (tasksRes?.data) setTasksList(tasksRes.data);
+      }
+    } catch (err) {
+      console.error('Error cancelling assignment:', err);
+      showToast(err?.response?.data?.error || err.message || 'Failed to cancel assignment.');
     } finally {
       setIsActionProcessing(false);
     }
@@ -453,6 +546,64 @@ export const AdminDashboard = () => {
     } catch (err) {
       console.error('Error updating status:', err);
       showToast(err?.response?.data?.error || err.message || 'Failed to update status.');
+    } finally {
+      setIsActionProcessing(false);
+    }
+  };
+
+  const openScheduleLiveCheck = (app) => {
+    const existingDt = app.live_check_scheduled_at
+      ? String(app.live_check_scheduled_at).replace(' ', 'T').slice(0, 16)
+      : '';
+    setLiveCheckForm({
+      applicationId: app.application_id,
+      scheduledAt: existingDt,
+      meetingUrl: app.live_check_meeting_url || '',
+      notes: app.live_check_notes || '',
+    });
+  };
+
+  const handleScheduleLiveCheck = async (e) => {
+    e.preventDefault();
+    if (!liveCheckForm.applicationId) return;
+    setIsActionProcessing(true);
+    try {
+      const res = await adminService.scheduleLiveCheck(liveCheckForm.applicationId, {
+        scheduled_at: liveCheckForm.scheduledAt,
+        meeting_url: liveCheckForm.meetingUrl,
+        notes: liveCheckForm.notes,
+      });
+      if (res?.success) {
+        showToast('Optional live verification scheduled for applicant.');
+        setLiveCheckForm({ applicationId: null, scheduledAt: '', meetingUrl: '', notes: '' });
+        const appsRes = await adminService.getTaskApplicants(selectedTaskForApplicants.task_id);
+        if (appsRes?.data) setTaskApplicants(appsRes.data);
+      }
+    } catch (err) {
+      console.error('Error scheduling live check:', err);
+      showToast(err?.response?.data?.error || err.message || 'Failed to schedule live verification.');
+    } finally {
+      setIsActionProcessing(false);
+    }
+  };
+
+  const handleCompleteLiveCheck = async (applicationId, outcome) => {
+    setIsActionProcessing(true);
+    try {
+      const notes = liveCheckOutcomeNotes[applicationId] || undefined;
+      const res = await adminService.completeLiveCheck(applicationId, { outcome, notes });
+      if (res?.success) {
+        showToast(
+          outcome === 'PASSED'
+            ? 'Live verification passed. Applicant is ready for assignment.'
+            : 'Live verification failed. Application marked as Rejected.'
+        );
+        const appsRes = await adminService.getTaskApplicants(selectedTaskForApplicants.task_id);
+        if (appsRes?.data) setTaskApplicants(appsRes.data);
+      }
+    } catch (err) {
+      console.error('Error completing live check:', err);
+      showToast(err?.response?.data?.error || err.message || 'Failed to record live check outcome.');
     } finally {
       setIsActionProcessing(false);
     }
@@ -670,6 +821,17 @@ export const AdminDashboard = () => {
                     Workforce Operations Console
                   </span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsUserMenuOpen(false);
+                    setIsMySessionsOpen(true);
+                  }}
+                  className="w-full text-left px-3.5 py-2 font-medium text-slate-300 hover:bg-[#15203d] hover:text-white flex items-center gap-2 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  Security &amp; Sessions
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1665,20 +1827,20 @@ export const AdminDashboard = () => {
                         onChange={(e) => setTaskStatusFilter(e.target.value)}
                         className="h-10 px-3 rounded-xl border border-[#1e2a4a] text-xs font-medium text-slate-300 bg-[#0d1428] focus:outline-none focus:border-indigo-500 cursor-pointer"
                       >
-                        <option value="ACTIVE">Active Tasks (Default)</option>
-                        <option value="INACTIVE">Inactive Tasks</option>
                         <option value="ALL">All Statuses</option>
+                        <option value="ACTIVE">Active Tasks</option>
+                        <option value="IN_PROGRESS">In Progress</option>
                         <option value="DRAFT">Draft</option>
-                        <option value="COMPLETED">Completed</option>
+                        <option value="CANCELLED">Cancelled</option>
                       </select>
 
-                      {(taskSearch || taskCategoryFilter !== 'ALL' || taskStatusFilter !== 'ACTIVE') && (
+                      {(taskSearch || taskCategoryFilter !== 'ALL' || taskStatusFilter !== 'ALL') && (
                         <button
                           type="button"
                           onClick={() => {
                             setTaskSearch('');
                             setTaskCategoryFilter('ALL');
-                            setTaskStatusFilter('ACTIVE');
+                            setTaskStatusFilter('ALL');
                           }}
                           className="h-10 px-3 rounded-xl border border-[#2b3a67] text-xs font-medium text-indigo-400 hover:text-indigo-300 bg-[#12192e] hover:bg-[#1a2542] transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
                           title="Reset Filters"
@@ -1693,7 +1855,21 @@ export const AdminDashboard = () => {
                   {/* Tasks Grid */}
                   {filteredTasks.length > 0 ? (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {filteredTasks.map((t) => (
+                      {filteredTasks.map((t) => {
+                        const posCount = Number(t.positions_count || 1);
+                        const assignedCnt = Number(t.assigned_count || 0);
+                        const remainingPos = typeof t.remaining_positions === 'number' ? t.remaining_positions : Math.max(0, posCount - assignedCnt);
+                        const staffingPct = Math.min(100, Math.round((assignedCnt / Math.max(1, posCount)) * 100));
+                        const isDescExpanded = Boolean(expandedTaskDescriptions[t.task_id]);
+                        const deadlineDate = t.application_deadline ? new Date(`${String(t.application_deadline).split('T')[0]}T00:00:00`) : null;
+                        const todayStart = new Date();
+                        todayStart.setHours(0, 0, 0, 0);
+                        const isDeadlinePassed = Boolean(deadlineDate && !Number.isNaN(deadlineDate.getTime()) && deadlineDate < todayStart);
+                        const hasOperationalHistory = Number(t.application_count || 0) > 0 || assignedCnt > 0 || t.status === 'IN_PROGRESS';
+                        const certList = Array.isArray(t.required_certifications) ? t.required_certifications : [];
+                        const topicList = Array.isArray(t.required_topics) ? t.required_topics : [];
+
+                        return (
                         <div key={t.task_id} className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 shadow-xl hover:border-[#2b3a67] transition-all flex flex-col justify-between">
                           <div>
                             <div className="flex items-start justify-between gap-3">
@@ -1705,25 +1881,36 @@ export const AdminDashboard = () => {
                                   {t.task_name}
                                 </h3>
                               </div>
-                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${getTaskStatusBadgeStyle(t.status)}`}>
+                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${getTaskStatusBadgeStyle(t.status)}`}>
                                 {t.status}
                               </span>
                             </div>
 
-                            <p className="text-xs text-slate-300 mt-2 line-clamp-2 leading-relaxed">
-                              {t.description || 'No detailed description provided for this task.'}
-                            </p>
+                            <div className="mt-2">
+                              <p className={`text-xs text-slate-300 leading-relaxed ${isDescExpanded ? '' : 'line-clamp-2'}`}>
+                                {t.description || 'No detailed description provided for this task.'}
+                              </p>
+                              {t.description && t.description.length > 100 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedTaskDescriptions(prev => ({ ...prev, [t.task_id]: !prev[t.task_id] }))}
+                                  className="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 mt-1 cursor-pointer"
+                                >
+                                  {isDescExpanded ? 'Hide full description' : 'View full description'}
+                                </button>
+                              )}
+                            </div>
 
-                            {/* Compensation & arrangement tags */}
+                            {/* Compensation, Work Arrangement & Duration */}
                             <div className="flex flex-wrap items-center gap-2 mt-3">
                               <span className="px-2.5 py-1 rounded-lg bg-emerald-950/70 text-emerald-300 text-[11px] font-semibold border border-emerald-500/30">
                                 {t.payment_type === 'Hourly' ? (
                                   t.hourly_rate_min != null
-                                    ? `${t.currency || 'KES'} ${Number(t.hourly_rate_min).toLocaleString()}${t.hourly_rate_max ? ` - ${Number(t.hourly_rate_max).toLocaleString()}` : ''} / hr`
+                                    ? `${t.currency || 'KES'} ${Number(t.hourly_rate_min).toLocaleString()}${t.hourly_rate_max ? `–${Number(t.hourly_rate_max).toLocaleString()}` : ''} / hour`
                                     : 'Hourly'
                                 ) : (
                                   t.fixed_budget != null
-                                    ? `${t.currency || 'KES'} ${Number(t.fixed_budget).toLocaleString()} (Fixed)`
+                                    ? `${t.currency || 'KES'} ${Number(t.fixed_budget).toLocaleString()} total budget`
                                     : 'Fixed Budget'
                                 )}
                               </span>
@@ -1732,48 +1919,75 @@ export const AdminDashboard = () => {
                                 {t.work_arrangement || 'Remote'}
                               </span>
 
-                              {t.positions_count > 1 && (
-                                <span className="px-2.5 py-1 rounded-lg bg-indigo-950/70 text-indigo-300 text-[11px] font-medium border border-indigo-500/30">
-                                  {t.positions_count} Openings
+                              {t.expected_duration && (
+                                <span className="px-2.5 py-1 rounded-lg bg-[#12192e] text-slate-300 text-[11px] font-medium border border-[#2b3a67]">
+                                  {t.expected_duration}
                                 </span>
                               )}
-
-                              <span className="px-2.5 py-1 rounded-lg bg-purple-950/70 text-purple-300 text-[11px] font-medium border border-purple-500/30">
-                                {t.application_count || 0} applicant{t.application_count !== 1 ? 's' : ''}
-                              </span>
                             </div>
 
-                            {/* Eligibility Requirements breakdown */}
+                            {/* Staffing Progress & Applicant Count */}
+                            <div className="mt-3.5 p-3 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-2">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-semibold text-slate-300">
+                                  Staffing Progress: <strong className="text-white">{assignedCnt} / {posCount} Positions Filled</strong>
+                                </span>
+                                <span className={`font-semibold ${remainingPos > 0 ? 'text-indigo-300' : 'text-emerald-400'}`}>
+                                  {remainingPos} {remainingPos === 1 ? 'Vacancy' : 'Vacancies'} Remaining
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 rounded-full bg-[#151f38] overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${remainingPos === 0 ? 'bg-emerald-500' : 'bg-indigo-500'}`}
+                                  style={{ width: `${staffingPct}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5 flex-wrap gap-2">
+                                <span>
+                                  Applicants: <strong className="text-white">{t.active_application_count ?? t.application_count ?? 0}</strong>
+                                  {t.application_count > (t.active_application_count ?? t.application_count) ? ` (${t.application_count} total)` : ''}
+                                </span>
+                                {deadlineDate && !Number.isNaN(deadlineDate.getTime()) && (
+                                  <span className={isDeadlinePassed ? 'text-rose-400 font-semibold' : 'text-slate-400'}>
+                                    Deadline: {deadlineDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}
+                                    {isDeadlinePassed ? ' (Passed)' : ''}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Task Requirements Breakdown */}
                             <div className="mt-4 pt-3 border-t border-[#1b2542] space-y-2">
                               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                                Mandatory Prerequisites
+                                Task Requirements
                               </p>
-                              <div className="grid grid-cols-2 gap-2 text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                                 <div className="p-2.5 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                                  <span className="text-[10px] text-slate-400 block font-medium">Min. Competency</span>
-                                  <span className={`inline-block mt-0.5 px-2 py-0.2 rounded-full text-[10px] font-semibold border ${getCompetencyBadgeStyle(t.minimum_competency)}`}>
-                                    {t.minimum_competency || 'BASIC'}
+                                  <span className="text-[10px] text-slate-400 block font-medium">Min. Verified Experience</span>
+                                  <span className="font-semibold text-white mt-0.5 block text-[11px]">
+                                    {t.minimum_experience_months ? `${t.minimum_experience_months} months verified` : 'None required'}
                                   </span>
                                 </div>
 
                                 <div className="p-2.5 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                                  <span className="text-[10px] text-slate-400 block font-medium">Min. Experience</span>
-                                  <span className="font-semibold text-white mt-0.5 block text-xs">
-                                    {t.minimum_experience_months ? `${t.minimum_experience_months} months` : 'None required'}
+                                  <span className="text-[10px] text-slate-400 block font-medium">Required Certifications</span>
+                                  <span
+                                    className="font-semibold text-white mt-0.5 block truncate text-[11px]"
+                                    title={certList.map(c => c.certification_name).join(', ')}
+                                  >
+                                    {certList.length > 0 ? certList.map(c => c.certification_name).join(', ') : 'Not required'}
                                   </span>
                                 </div>
 
                                 <div className="p-2.5 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                                  <span className="text-[10px] text-slate-400 block font-medium">Certification</span>
-                                  <span className="font-semibold text-white mt-0.5 block truncate text-xs" title={t.certification_name}>
-                                    {t.certification_name || 'Not required'}
-                                  </span>
-                                </div>
-
-                                <div className="p-2.5 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                                  <span className="text-[10px] text-slate-400 block font-medium">Exam Gate</span>
-                                  <span className="font-semibold text-white mt-0.5 block text-xs">
-                                    {t.exam_required ? 'Required' : 'Optional'}
+                                  <span className="text-[10px] text-slate-400 block font-medium">Prerequisite Assessments</span>
+                                  <span
+                                    className="font-semibold text-white mt-0.5 block truncate text-[11px]"
+                                    title={topicList.map(top => `${top.topic_name} — Required`).join(', ')}
+                                  >
+                                    {t.exam_required
+                                      ? (topicList.length > 0 ? topicList.map(top => top.topic_name).join(', ') : 'Assessment Required')
+                                      : 'Not required'}
                                   </span>
                                 </div>
                               </div>
@@ -1799,7 +2013,7 @@ export const AdminDashboard = () => {
                                 onClick={() => handleToggleTaskStatus(t)}
                                 className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#12192e] text-slate-300 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
                               >
-                                {t.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
+                                {(t.status === 'ACTIVE' || t.status === 'IN_PROGRESS') ? 'Cancel Task' : 'Publish'}
                               </button>
                               <button
                                 type="button"
@@ -1810,16 +2024,22 @@ export const AdminDashboard = () => {
                               </button>
                               <button
                                 type="button"
+                                disabled={hasOperationalHistory}
                                 onClick={() => openDeleteTaskModal(t)}
-                                className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-950/30 border border-transparent hover:border-rose-900/40 transition-all cursor-pointer"
-                                title="Delete Task"
+                                className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-950/30 border border-transparent hover:border-rose-900/40 transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                                title={
+                                  hasOperationalHistory
+                                    ? 'Tasks with applications or assignments cannot be deleted; cancel instead.'
+                                    : 'Delete Task'
+                                }
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-12 text-center shadow-xl">
@@ -2071,29 +2291,51 @@ export const AdminDashboard = () => {
                                 <td className="py-3.5 px-4">
                                   <p className="font-semibold font-sora text-white leading-tight">{c.agent_name}</p>
                                   <p className="text-xs text-slate-400 font-normal">{c.agent_email}</p>
+                                  <p className="text-[11px] text-slate-500 mt-0.5">
+                                    {c.agent_experience_months || 0}m exp{c.agent_location ? ` • ${c.agent_location}` : ''}
+                                  </p>
                                 </td>
                                 <td className="py-3.5 px-4 font-semibold text-slate-200">
                                   {c.certification_name}
+                                  <span className="block text-[10px] font-semibold text-amber-300 mt-0.5">{c.status}</span>
                                 </td>
                                 <td className="py-3.5 px-4 text-slate-300">
                                   {c.issuing_organization || '—'}
                                 </td>
-                                <td className="py-3.5 px-4">
+                                <td className="py-3.5 px-4 space-y-1">
                                   {c.certificate_number && (
                                     <p className="font-mono text-xs text-indigo-300">{c.certificate_number}</p>
                                   )}
-                                  {c.credential_url ? (
-                                    <a
-                                      href={c.credential_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 hover:underline mt-0.5"
-                                    >
-                                      <span>Verify Link</span>
-                                      <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  ) : (
-                                    <span className="text-xs text-slate-500">No link provided</span>
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    {c.credential_url ? (
+                                      <a
+                                        href={c.credential_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 hover:underline"
+                                      >
+                                        <span>Verify Link</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ) : (
+                                      <span className="text-[11px] text-slate-500">No URL</span>
+                                    )}
+                                    {c.has_document ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleInspectCertDocument(c.agent_cert_id || c.agent_certification_id)}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-950/50 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-900/60 cursor-pointer"
+                                        title={c.document_original_name || 'Inspect uploaded certificate document'}
+                                      >
+                                        <FileText className="w-3 h-3" />
+                                        <span>Inspect Document</span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-[11px] text-slate-500">No file</span>
+                                    )}
+                                  </div>
+                                  {c.has_document && c.document_original_name && (
+                                    <p className="text-[10px] text-slate-400 truncate max-w-[200px]">{c.document_original_name}</p>
                                   )}
                                 </td>
                                 <td className="py-3.5 px-4 text-xs text-slate-300">
@@ -2101,7 +2343,7 @@ export const AdminDashboard = () => {
                                   {c.expiry_date ? <span> &rarr; {c.expiry_date}</span> : <span className="text-slate-500"> (No Expiry)</span>}
                                 </td>
                                 <td className="py-3.5 px-4 text-xs text-slate-400">
-                                  {c.created_at ? new Date(c.created_at).toLocaleDateString() : '—'}
+                                  {(c.submitted_at || c.created_at) ? new Date(c.submitted_at || c.created_at).toLocaleDateString() : '—'}
                                 </td>
                                 <td className="py-3.5 px-4 text-right">
                                   <div className="flex items-center justify-end gap-2">
@@ -2267,11 +2509,143 @@ export const AdminDashboard = () => {
                       </div>
                     )}
                   </div>
+
+                  {/* Section 3: Assessment Retake Requests */}
+                  <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] shadow-xl overflow-hidden">
+                    <div className="px-6 py-4 border-b border-[#1b2542] flex items-center justify-between bg-[#080d1a]">
+                      <div className="flex items-center gap-2">
+                        <RotateCcw className="w-4 h-4 text-amber-400" />
+                        <h3 className="text-sm font-bold font-sora text-white">
+                          Assessment Retake Requests
+                        </h3>
+                        <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[#151f38] text-slate-300 border border-[#26355d]">
+                          {pendingRetakeRequestsCount} Pending
+                        </span>
+                      </div>
+                    </div>
+
+                    {retakeRequests.length > 0 ? (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs sm:text-sm">
+                          <thead>
+                            <tr className="bg-[#080d1a] border-b border-[#1b2542] text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                              <th className="py-3.5 px-4 font-semibold">Agent</th>
+                              <th className="py-3.5 px-4 font-semibold">Topic</th>
+                              <th className="py-3.5 px-4 font-semibold">Attempts Used</th>
+                              <th className="py-3.5 px-4 font-semibold">Appeal Reason</th>
+                              <th className="py-3.5 px-4 font-semibold">Status</th>
+                              <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#1b2542]/60 text-slate-300">
+                            {retakeRequests.map((rr) => (
+                              <tr key={rr.request_id} className="hover:bg-[#121a36]/40 transition-colors">
+                                <td className="py-3.5 px-4">
+                                  <p className="font-semibold font-sora text-white leading-tight">{rr.agent_name}</p>
+                                  <p className="text-xs text-slate-400 font-normal">{rr.agent_email}</p>
+                                </td>
+                                <td className="py-3.5 px-4 font-semibold text-indigo-300">{rr.topic_name}</td>
+                                <td className="py-3.5 px-4 font-mono text-xs">{rr.attempts_used ?? 0}</td>
+                                <td className="py-3.5 px-4 text-xs text-slate-300 max-w-xs">{rr.reason}</td>
+                                <td className="py-3.5 px-4">
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                    rr.status === 'APPROVED'
+                                      ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/30'
+                                      : rr.status === 'DENIED'
+                                      ? 'bg-rose-950/60 text-rose-300 border-rose-500/30'
+                                      : 'bg-amber-950/60 text-amber-300 border-amber-500/30'
+                                  }`}>
+                                    {rr.status}
+                                  </span>
+                                  {rr.review_notes && (
+                                    <p className="text-[10px] text-slate-400 mt-1">{rr.review_notes}</p>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 text-right">
+                                  {rr.status === 'PENDING' ? (
+                                    <div className="flex items-center justify-end gap-2">
+                                      <Button
+                                        size="sm"
+                                        className="text-xs bg-emerald-600 hover:bg-emerald-500 text-white font-medium border border-emerald-500/40"
+                                        disabled={isReviewingAction}
+                                        onClick={() => handleReviewRetake(rr.request_id, 'APPROVED', 'Approved extra assessment attempt')}
+                                      >
+                                        Grant Extra Attempt
+                                      </Button>
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        className="text-xs text-rose-400 hover:bg-rose-500/10 hover:text-rose-300"
+                                        disabled={isReviewingAction}
+                                        onClick={() => setRetakeReviewModal({ isOpen: true, request: rr, decision: 'DENIED', notes: '' })}
+                                      >
+                                        Deny
+                                      </Button>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] text-slate-500">
+                                      {rr.reviewer_name ? `By ${rr.reviewer_name}` : 'Reviewed'}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="p-8 text-center text-slate-400 bg-[#0b1020]">
+                        <RotateCcw className="w-6 h-6 text-slate-500 mx-auto mb-2" />
+                        <p className="text-sm font-semibold font-sora text-slate-200">No assessment retake requests</p>
+                        <p className="text-xs text-slate-400 mt-0.5">Agent appeals for extra assessment attempts will appear here.</p>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </>
           )}
         </main>
+
+        {retakeReviewModal.isOpen && retakeReviewModal.request && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+            <div className="w-full max-w-md bg-[#0d1428] rounded-2xl shadow-2xl border border-[#2b3a67] p-6 text-white space-y-4">
+              <h3 className="text-base font-bold font-sora text-white">Deny Retake Request</h3>
+              <p className="text-xs text-slate-400">
+                Agent: <strong className="text-white">{retakeReviewModal.request.agent_name}</strong> &bull; Topic: <strong className="text-indigo-300">{retakeReviewModal.request.topic_name}</strong>
+              </p>
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Denial Reason <span className="text-rose-400">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={retakeReviewModal.notes}
+                  onChange={(e) => setRetakeReviewModal(prev => ({ ...prev, notes: e.target.value }))}
+                  placeholder="Provide an explanation visible to the agent..."
+                  className="w-full px-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRetakeReviewModal({ isOpen: false, request: null, decision: 'DENIED', notes: '' })}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!retakeReviewModal.notes.trim() || isReviewingAction}
+                  onClick={() => handleReviewRetake(retakeReviewModal.request.request_id, 'DENIED', retakeReviewModal.notes)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50"
+                >
+                  Confirm Denial
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
 
@@ -2414,6 +2788,39 @@ export const AdminDashboard = () => {
                         <p className="text-xs text-slate-300 leading-relaxed">
                           {selectedAgentProfile?.bio || selectedAgent.education || 'No detailed background provided.'}
                         </p>
+                      </div>
+
+                      {/* Specialisations & Self-Declared Skills */}
+                      <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-bold font-sora text-white uppercase tracking-wider">
+                            Specialisations &amp; Declared Skills
+                          </h4>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/50 text-amber-300 border border-amber-500/30 font-semibold">
+                            Self-Declared (Separate from Assessed Competencies)
+                          </span>
+                        </div>
+                        {selectedAgentProfile?.specialisations?.length > 0 && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[11px] text-slate-400">Specialisations:</span>
+                            {selectedAgentProfile.specialisations.map((cat) => (
+                              <span key={cat.category_id} className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">
+                                {cat.category_name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {selectedAgentProfile?.declared_skills?.length > 0 ? (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {selectedAgentProfile.declared_skills.map((sk) => (
+                              <span key={sk.skill_id} className="px-2 py-0.5 rounded-md text-[11px] bg-[#131d3b] text-slate-200 border border-[#24335c]">
+                                {sk.skill_name} <span className="text-slate-400">({sk.proficiency_level})</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">No skills declared on agent profile.</p>
+                        )}
                       </div>
 
                       {/* Profile Readiness & Governance */}
@@ -2936,12 +3343,16 @@ export const AdminDashboard = () => {
             {/* Header */}
             <div className="p-5 sm:p-6 border-b border-[#1b2542] flex items-center justify-between bg-[#0d1428]">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-950/70 text-indigo-300 border border-indigo-500/30">
                     {selectedTaskForApplicants?.category_name || 'General'}
                   </span>
                   <span className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${getCompetencyBadgeStyle(selectedTaskForApplicants?.minimum_competency)}`}>
                     Min. {selectedTaskForApplicants?.minimum_competency || 'ELIGIBLE'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-500/30">
+                    {selectedTaskForApplicants?.assigned_count ?? taskApplicants.filter(a => a.status === 'Assigned').length}/
+                    {selectedTaskForApplicants?.positions_count || 1} Assigned
                   </span>
                 </div>
                 <h3 className="text-base sm:text-lg font-bold font-sora text-white mt-1">
@@ -3017,6 +3428,24 @@ export const AdminDashboard = () => {
                               >
                                 {app.status}
                               </span>
+                              {app.live_check_status && app.live_check_status !== 'NOT_REQUESTED' && (
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[11px] font-semibold border flex items-center gap-1 ${
+                                    app.live_check_status === 'PASSED'
+                                      ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                                      : app.live_check_status === 'FAILED'
+                                      ? 'bg-rose-950/70 text-rose-300 border-rose-500/40'
+                                      : 'bg-amber-950/70 text-amber-300 border-amber-500/40'
+                                  }`}
+                                >
+                                  <Video className="w-3 h-3" />
+                                  {app.live_check_status === 'SCHEDULED'
+                                    ? 'Live Check Scheduled'
+                                    : app.live_check_status === 'PASSED'
+                                    ? 'Live Check Passed'
+                                    : 'Live Check Failed'}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-4 text-xs text-slate-400 mt-1 flex-wrap">
                               <span className="flex items-center gap-1">
@@ -3037,7 +3466,7 @@ export const AdminDashboard = () => {
                           </div>
 
                           {/* Action Buttons */}
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                             {!isAssigned && !isRejected && (
                               <>
                                 {!isShortlisted && (
@@ -3052,6 +3481,16 @@ export const AdminDashboard = () => {
                                 )}
                                 <button
                                   type="button"
+                                  onClick={() => openScheduleLiveCheck(app)}
+                                  disabled={isActionProcessing}
+                                  title="Optional: schedule a 5-minute live verification check before assigning"
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-950/40 text-amber-300 hover:text-white border border-amber-500/40 transition-all flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Video className="w-3.5 h-3.5" />
+                                  <span>{app.live_check_status === 'SCHEDULED' ? 'Reschedule Check' : 'Schedule Live Check'}</span>
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => handleUpdateApplicationStatus(app.application_id, 'Rejected')}
                                   disabled={isActionProcessing}
                                   className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-950/40 text-rose-300 hover:text-white border border-rose-900/50 transition-all cursor-pointer"
@@ -3061,12 +3500,18 @@ export const AdminDashboard = () => {
                                 <button
                                   type="button"
                                   onClick={() => handleAssignTask(app.application_id)}
-                                  disabled={isActionProcessing || !app.meets_prerequisites || selectedTaskForApplicants?.status === 'COMPLETED'}
+                                  disabled={
+                                    isActionProcessing ||
+                                    !app.meets_prerequisites ||
+                                    selectedTaskForApplicants?.status !== 'ACTIVE' ||
+                                    (selectedTaskForApplicants?.remaining_positions ??
+                                      Math.max(0, (selectedTaskForApplicants?.positions_count || 1) - taskApplicants.filter(a => a.status === 'Assigned').length)) <= 0
+                                  }
                                   title={
                                     !app.meets_prerequisites
                                       ? 'Applicant does not satisfy all mandatory prerequisites'
-                                      : selectedTaskForApplicants?.status === 'COMPLETED'
-                                      ? 'Task is already completed/filled'
+                                      : selectedTaskForApplicants?.status !== 'ACTIVE'
+                                      ? `Task is ${selectedTaskForApplicants?.status || 'unavailable'} (must be ACTIVE)`
                                       : 'Assign this task to applicant'
                                   }
                                   className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -3077,13 +3522,154 @@ export const AdminDashboard = () => {
                               </>
                             )}
                             {isAssigned && (
-                              <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/70 px-3 py-1 rounded-lg border border-emerald-500/40">
-                                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                                Assigned Agent
-                              </span>
+                              <div className="flex items-center gap-2 flex-wrap justify-end">
+                                <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/70 px-3 py-1 rounded-lg border border-emerald-500/40">
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                                  <span>
+                                    Assigned{app.assigned_at ? ` (${new Date(app.assigned_at).toLocaleDateString()})` : ''}
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUnassignTask(app.application_id)}
+                                  disabled={isActionProcessing}
+                                  title="Cancel assignment and reopen position"
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-950/40 text-amber-300 hover:text-white border border-amber-500/40 cursor-pointer disabled:opacity-50"
+                                >
+                                  Unassign
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>
+
+                        {/* Optional Inline Schedule Live Check Form */}
+                        {liveCheckForm.applicationId === app.application_id && (
+                          <form
+                            onSubmit={handleScheduleLiveCheck}
+                            className="mt-3 p-4 rounded-xl bg-[#070b14] border border-amber-500/40 space-y-3"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                                <Video className="w-4 h-4" />
+                                Optional Post-Shortlist Live Verification
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLiveCheckForm({ applicationId: null, scheduledAt: '', meetingUrl: '', notes: '' })}
+                                className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                                  Date & Time
+                                </label>
+                                <input
+                                  type="datetime-local"
+                                  required
+                                  value={liveCheckForm.scheduledAt}
+                                  onChange={(e) => setLiveCheckForm(prev => ({ ...prev, scheduledAt: e.target.value }))}
+                                  className="w-full px-3 py-1.5 rounded-lg bg-[#0d1428] border border-[#2b3a67] text-xs text-white focus:outline-none focus:border-amber-400"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                                  Meeting Link (Google Meet / Zoom / Teams)
+                                </label>
+                                <input
+                                  type="url"
+                                  required
+                                  placeholder="https://meet.google.com/..."
+                                  value={liveCheckForm.meetingUrl}
+                                  onChange={(e) => setLiveCheckForm(prev => ({ ...prev, meetingUrl: e.target.value }))}
+                                  className="w-full px-3 py-1.5 rounded-lg bg-[#0d1428] border border-[#2b3a67] text-xs text-white focus:outline-none focus:border-amber-400"
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                                Verification Focus / Officer Notes (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="e.g., 5-min check on Product Knowledge & customer escalation scenario"
+                                value={liveCheckForm.notes}
+                                onChange={(e) => setLiveCheckForm(prev => ({ ...prev, notes: e.target.value }))}
+                                className="w-full px-3 py-1.5 rounded-lg bg-[#0d1428] border border-[#2b3a67] text-xs text-white focus:outline-none focus:border-amber-400"
+                              />
+                            </div>
+                            <div className="flex justify-end">
+                              <button
+                                type="submit"
+                                disabled={isActionProcessing}
+                                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                Confirm Live Check
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        {/* Scheduled Live Check Status & Outcome Controls */}
+                        {app.live_check_status === 'SCHEDULED' && !isAssigned && !isRejected && (
+                          <div className="mt-3 p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2.5">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                              <div className="space-y-0.5">
+                                <span className="font-semibold text-amber-300 flex items-center gap-1.5">
+                                  <Video className="w-3.5 h-3.5" />
+                                  Live Check Scheduled:{' '}
+                                  {app.live_check_scheduled_at ? new Date(app.live_check_scheduled_at).toLocaleString() : 'TBD'}
+                                </span>
+                                {app.live_check_notes && (
+                                  <p className="text-slate-300 text-[11px]">Focus: {app.live_check_notes}</p>
+                                )}
+                              </div>
+                              {app.live_check_meeting_url && (
+                                <a
+                                  href={app.live_check_meeting_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-1.5 rounded-lg bg-[#15203d] text-indigo-300 hover:text-white border border-[#2b3a67] text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                                >
+                                  <span>Join Meeting</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-amber-500/20">
+                              <input
+                                type="text"
+                                placeholder="Optional verification outcome notes..."
+                                value={liveCheckOutcomeNotes[app.application_id] || ''}
+                                onChange={(e) =>
+                                  setLiveCheckOutcomeNotes(prev => ({ ...prev, [app.application_id]: e.target.value }))
+                                }
+                                className="flex-1 px-3 py-1.5 rounded-lg bg-[#070b14] border border-[#2b3a67] text-xs text-white focus:outline-none focus:border-amber-400"
+                              />
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isActionProcessing}
+                                  onClick={() => handleCompleteLiveCheck(app.application_id, 'PASSED')}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  Pass Live Check
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isActionProcessing}
+                                  onClick={() => handleCompleteLiveCheck(app.application_id, 'FAILED')}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-700 hover:bg-rose-600 text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  Fail &amp; Reject
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
 
                         {/* Candidate Notes */}
                         {app.notes && (
@@ -3149,6 +3735,22 @@ export const AdminDashboard = () => {
                             </div>
                           </div>
                         </div>
+
+                        {(app.specialisations?.length > 0 || app.declared_skills?.length > 0) && (
+                          <div className="mt-2.5 p-2.5 rounded-xl bg-[#070b14] border border-[#1b2542] flex items-center gap-2 flex-wrap text-[11px]">
+                            <span className="text-slate-400 font-medium">Profile Skills (Self-Declared):</span>
+                            {app.specialisations?.map((cat) => (
+                              <span key={`cat-${cat.category_id}`} className="px-2 py-0.5 rounded-md bg-indigo-950/60 text-indigo-300 border border-indigo-500/30 font-semibold">
+                                {cat.category_name}
+                              </span>
+                            ))}
+                            {app.declared_skills?.slice(0, 6).map((sk) => (
+                              <span key={`sk-${sk.skill_id}`} className="px-2 py-0.5 rounded-md bg-[#131d3b] text-slate-200 border border-[#24335c]">
+                                {sk.skill_name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
 
                         {/* Stage 1 Ineligible Notice — Explains why Stage 2 is not run */}
                         {!app.meets_prerequisites && (
@@ -3476,6 +4078,65 @@ export const AdminDashboard = () => {
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 disabled:opacity-50 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
               >
                 {isActionProcessing ? 'Logging Override...' : 'Confirm Assignment & Log Override'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Account Security & My Active Sessions Modal */}
+      {isMySessionsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-[#0b1020] rounded-2xl border border-[#202e52] shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#1b2542] flex items-center justify-between bg-[#0d1428] shrink-0">
+              <h3 className="text-sm font-bold font-sora text-white">Workforce Officer — Account Security &amp; Sessions</h3>
+              <button
+                type="button"
+                onClick={() => setIsMySessionsOpen(false)}
+                className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-[#151f38] cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-5">
+              <ChangePasswordPanel />
+              <ActiveSessionsPanel compact />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cancel Task Confirmation Modal */}
+      {taskToCancel && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="w-full max-w-md bg-[#0b1020] rounded-2xl border border-amber-500/40 shadow-2xl p-6 space-y-4 text-[#e8ebf7]">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold font-sora text-white">Cancel Task?</h3>
+                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                  Are you sure you want to cancel <strong className="text-white">&ldquo;{taskToCancel.task_name}&rdquo;</strong>?
+                  Existing applications and audit history will be preserved, and no new applications will be accepted.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setTaskToCancel(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#12192e] text-slate-300 hover:text-white border border-[#2b3a67] cursor-pointer"
+              >
+                Keep Task
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleTaskStatus(taskToCancel, true)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white cursor-pointer"
+              >
+                Confirm Cancel Task
               </button>
             </div>
           </div>

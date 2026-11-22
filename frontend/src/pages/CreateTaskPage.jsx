@@ -73,6 +73,7 @@ export const CreateTaskPage = () => {
     description: '',
     deliverables: '',
     required_skills: [],
+    required_skill_ids: [],
     work_arrangement: 'Remote',
     location: '',
     payment_type: 'Hourly',
@@ -108,6 +109,9 @@ export const CreateTaskPage = () => {
             const skillsArr = t.required_skills 
               ? t.required_skills.split(',').map(s => s.trim()).filter(Boolean)
               : [];
+            const skillIdsArr = Array.isArray(t.required_skill_ids)
+              ? t.required_skill_ids.map((id) => parseInt(id, 10)).filter(Boolean)
+              : [];
 
             let certIds = [];
             if (Array.isArray(t.required_certification_ids) && t.required_certification_ids.length > 0) {
@@ -127,6 +131,7 @@ export const CreateTaskPage = () => {
               description: t.description || '',
               deliverables: t.deliverables || '',
               required_skills: skillsArr,
+              required_skill_ids: skillIdsArr,
               work_arrangement: t.work_arrangement || 'Remote',
               location: t.location || '',
               payment_type: t.payment_type || 'Hourly',
@@ -174,21 +179,39 @@ export const CreateTaskPage = () => {
     }
   };
 
-  // Skill Tags Handlers
+  // Skill Tags Handlers (connected to central skills catalogue)
   const handleAddSkill = (skillToAdd) => {
-    const val = (skillToAdd || skillInput).trim();
+    const isObj = typeof skillToAdd === 'object' && skillToAdd !== null;
+    const val = (isObj ? skillToAdd.skill_name : (skillToAdd || skillInput)).trim();
     if (!val) return;
+
+    const catalogueMatch = isObj
+      ? skillToAdd
+      : (metadata.skills || []).find((s) => s.skill_name.toLowerCase() === val.toLowerCase());
+
     if (!formData.required_skills.includes(val)) {
       updateField('required_skills', [...formData.required_skills, val]);
+    }
+    if (catalogueMatch?.skill_id && !formData.required_skill_ids.includes(catalogueMatch.skill_id)) {
+      updateField('required_skill_ids', [...formData.required_skill_ids, catalogueMatch.skill_id]);
     }
     setSkillInput('');
   };
 
   const handleRemoveSkill = (skillToRemove) => {
+    const catalogueMatch = (metadata.skills || []).find(
+      (s) => s.skill_name.toLowerCase() === skillToRemove.toLowerCase()
+    );
     updateField(
       'required_skills',
       formData.required_skills.filter(s => s !== skillToRemove)
     );
+    if (catalogueMatch?.skill_id) {
+      updateField(
+        'required_skill_ids',
+        formData.required_skill_ids.filter(id => id !== catalogueMatch.skill_id)
+      );
+    }
   };
 
   // Certification Multi-select Handlers
@@ -283,6 +306,12 @@ export const CreateTaskPage = () => {
         }
       }
 
+      const posRaw = String(formData.positions_count ?? '').trim();
+      const posNum = Number(posRaw);
+      if (!posRaw || !Number.isInteger(posNum) || posNum < 1) {
+        errors.positions_count = 'Available positions must be a positive whole number (at least 1).';
+      }
+
       if (!formData.application_deadline) {
         errors.application_deadline = 'Application deadline is required when publishing.';
       } else {
@@ -328,6 +357,7 @@ export const CreateTaskPage = () => {
         description: formData.description.trim(),
         deliverables: formData.deliverables.trim() || null,
         required_skills: formData.required_skills,
+        required_skill_ids: formData.required_skill_ids,
         work_arrangement: formData.work_arrangement,
         location: formData.location.trim() || null,
         payment_type: formData.payment_type,
@@ -755,23 +785,32 @@ export const CreateTaskPage = () => {
                   </div>
                 )}
 
-                {/* Suggestions */}
+                {/* Catalogue Suggestions (filtered by search or selected category) */}
                 <div className="flex items-center gap-1.5 flex-wrap pt-1">
-                  <span className="text-[11px] text-slate-500 font-medium">Suggestions:</span>
-                  {SKILL_SUGGESTIONS.map((s) => (
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    {(metadata.skills || []).length > 0 ? 'Skills Catalogue:' : 'Suggestions:'}
+                  </span>
+                  {((metadata.skills || []).length > 0
+                    ? (metadata.skills || []).filter((s) => {
+                        const q = skillInput.trim().toLowerCase();
+                        if (q) return s.skill_name.toLowerCase().includes(q);
+                        return !formData.category_id || String(s.category_id) === String(formData.category_id);
+                      })
+                    : SKILL_SUGGESTIONS.map((name) => ({ skill_id: name, skill_name: name }))
+                  ).map((s) => (
                     <button
-                      key={s}
+                      key={s.skill_id || s.skill_name}
                       type="button"
                       onClick={() => handleAddSkill(s)}
-                      disabled={formData.required_skills.includes(s)}
+                      disabled={formData.required_skills.includes(s.skill_name)}
                       className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#0d1428] border border-[#1e2a4a] text-slate-400 hover:text-white hover:border-indigo-500/50 disabled:opacity-40 disabled:cursor-not-allowed transition-all cursor-pointer"
                     >
-                      + {s}
+                      + {s.skill_name}
                     </button>
                   ))}
                 </div>
-                <p className="text-[10px] text-slate-500 mt-1.5 italic">
-                  * Descriptive task tags only. These do not independently gate qualification.
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Descriptive task tags only. These do not independently gate qualification.
                 </p>
               </div>
             </div>
@@ -946,13 +985,28 @@ export const CreateTaskPage = () => {
                     <input
                       type="number"
                       min="1"
+                      step="1"
                       value={formData.positions_count}
-                      onChange={(e) => updateField('positions_count', Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#0d1428] border border-[#1e2a4a] text-white text-sm focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/40 transition-all"
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        updateField('positions_count', raw === '' ? '' : raw);
+                      }}
+                      className={`w-full pl-9 pr-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none ${
+                        inlineErrors.positions_count
+                          ? 'border-rose-500/60 bg-rose-950/20 text-white focus:border-rose-500'
+                          : 'bg-[#0d1428] border-[#1e2a4a] text-white focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/40'
+                      }`}
                     />
                     <Users className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1">Maximum assignable candidates</p>
+                  {inlineErrors.positions_count ? (
+                    <p className="text-xs text-rose-400 mt-1 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      {inlineErrors.positions_count}
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 mt-1">Number of agents required to fill this task.</p>
+                  )}
                 </div>
 
                 {/* Application Deadline */}
@@ -963,6 +1017,7 @@ export const CreateTaskPage = () => {
                   <div className="relative">
                     <input
                       type="date"
+                      min={new Date().toISOString().split('T')[0]}
                       value={formData.application_deadline}
                       onChange={(e) => updateField('application_deadline', e.target.value)}
                       className={`w-full pl-9 pr-3.5 py-2.5 rounded-xl border text-sm transition-all focus:outline-none ${
@@ -973,6 +1028,11 @@ export const CreateTaskPage = () => {
                     />
                     <Calendar className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   </div>
+                  {formData.application_deadline && (
+                    <p className="text-[11px] text-emerald-400 mt-1">
+                      Selected: {new Date(`${formData.application_deadline}T00:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}
+                    </p>
+                  )}
                   {inlineErrors.application_deadline ? (
                     <p className="text-xs text-rose-400 mt-1 flex items-center gap-1">
                       <AlertCircle className="w-3.5 h-3.5" />
@@ -1223,9 +1283,12 @@ export const CreateTaskPage = () => {
                       <strong>Competency Assessments:</strong>{' '}
                       {formData.exam_required 
                         ? (selectedTopics.length > 0 
-                            ? `Must pass ${selectedTopics.length} assessment topic(s) with at least 70% passing score (${selectedTopics.map(t => t.topic_name).join(', ')}).`
+                            ? `Must pass ${selectedTopics.length} assessment topic(s): ${selectedTopics.map(t => `${t.topic_name} (>=${t.passing_score ?? 70}%)`).join(', ')}.`
                             : 'Assessment required; select at least one topic in Section D below.')
                         : 'No prerequisite assessment required.'}
+                    </li>
+                    <li>
+                      <strong>Skills Tags:</strong> Descriptive only; not used as eligibility gates.
                     </li>
                   </ul>
 
@@ -1260,7 +1323,10 @@ export const CreateTaskPage = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     type="button"
-                    onClick={() => updateField('exam_required', false)}
+                    onClick={() => {
+                      setIsDirty(true);
+                      setFormData(prev => ({ ...prev, exam_required: false, required_topic_ids: [] }));
+                    }}
                     className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
                       !formData.exam_required
                         ? 'bg-indigo-600/20 border-indigo-500/60 text-white shadow-xs'

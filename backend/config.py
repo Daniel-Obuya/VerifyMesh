@@ -48,6 +48,21 @@ class Config:
     ASSESSMENT_ATTEMPT_DURATION_MINUTES = int(os.getenv('ASSESSMENT_ATTEMPT_DURATION_MINUTES', 30))
     MAX_ASSESSMENT_ATTEMPTS = int(os.getenv('MAX_ASSESSMENT_ATTEMPTS', 10))
 
+    # Role-Based Session Management & Inactivity Timeout Policies (Authoritative Backend Config)
+    SESSION_ABSOLUTE_LIFETIME_SECONDS = int(os.getenv('SESSION_ABSOLUTE_LIFETIME_SECONDS', 8 * 3600))
+    SESSION_WARNING_LEAD_SECONDS = int(os.getenv('SESSION_WARNING_LEAD_SECONDS', 2 * 60))
+    SESSION_INACTIVITY_TIMEOUT_PLATFORM_ADMIN = int(os.getenv('SESSION_INACTIVITY_TIMEOUT_PLATFORM_ADMIN', 15 * 60))
+    SESSION_INACTIVITY_TIMEOUT_WORKFORCE_OFFICER = int(os.getenv('SESSION_INACTIVITY_TIMEOUT_WORKFORCE_OFFICER', 20 * 60))
+    SESSION_INACTIVITY_TIMEOUT_AGENT = int(os.getenv('SESSION_INACTIVITY_TIMEOUT_AGENT', 30 * 60))
+
+    # Certificate Document Upload Security Settings (non-public storage directory)
+    CERT_UPLOAD_DIR = os.getenv(
+        'CERT_UPLOAD_DIR',
+        str(PROJECT_ROOT / 'backend' / 'uploads' / 'certificates')
+    )
+    CERT_MAX_FILE_SIZE_BYTES = int(os.getenv('CERT_MAX_FILE_SIZE_BYTES', 5 * 1024 * 1024))
+    CERT_ALLOWED_MIME_TYPES = ('application/pdf', 'image/jpeg', 'image/png')
+
     @classmethod
     def validate(cls):
         """Validate required secrets and configuration settings."""

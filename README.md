@@ -1,6 +1,6 @@
-# VerifyMesh: AI-Assisted Workforce Competency & Task Eligibility Engine
+# VerifyMesh: An Intelligent Credential Verification and Workforce Eligibility Gateway
 
-**An Intelligent Workforce Qualification Verification and Task Allocation Platform**  
+**A Decoupled Two-Stage Qualification Verification and Workforce Allocation Platform**  
 *Undergraduate Computer Science Capstone Project — Chapter 5 System Implementation & Testing*  
 *Author:* **Daniel Obuya** | *Institution:* **Strathmore University** | *Repository:* [GitHub](https://github.com/Daniel-Obuya/VerifyMesh)
 
@@ -8,169 +8,152 @@
 
 ## 1. Executive Summary & Problem Statement
 
-In decentralized workforce platforms, crowdsourcing networks, and distributed labor marketplaces, matching independent workers to high-stakes operational tasks is frequently compromised by **self-reported credential fraud**, **resume embellishment**, and **manual administrative screening bottlenecks**. 
+In decentralized workforce platforms, crowdsourcing networks, and distributed labor marketplaces, matching independent workers to operational tasks is frequently compromised by **self-reported credential fraud**, **resume embellishment**, and **manual administrative screening bottlenecks**.
 
-**VerifyMesh** solves this challenge through a **Decoupled Two-Stage Evaluation Architecture**:
+**VerifyMesh** addresses this through a **Decoupled Two-Stage Evaluation Architecture** across three role-separated portals (**Agent**, **Workforce Officer**, and **Platform Administrator**):
 
 1. **Stage 1 — Deterministic Eligibility Engine (Authoritative Gatekeeper):**
-   - Cross-references candidate verified attributes against task prerequisites using hard, auditable domain rules:
-     - **Tenure Verification:** Administrator- and supervisor-verified experience tenure (in months) must meet or exceed task minimums.
-     - **Mandatory Certifications:** All required domain certifications must be verified and active.
-     - **Standardized Assessment Battery:** Overall multi-topic exam score must meet the task pass mark.
-     - **Topic Competency Floors:** Individual topic scores must satisfy topic-specific minimums (e.g., Communication, Product Knowledge, Sales, Customer Support).
-   - Candidates who fail any prerequisite receive a deterministic ineligibility status with transparent remediation feedback. **Ineligible candidates are never overridden by statistical predictions.**
+   - Evaluates candidate verified attributes in MySQL against mandatory task prerequisites using hard, auditable rules:
+     - **Verified Tenure:** Workforce Officer- and supervisor-verified work experience (in months) must meet or exceed task minimums.
+     - **Mandatory Certifications:** All task-required accreditation certifications must be `VERIFIED` and non-expired.
+     - **Standardized Topic Assessments:** Candidate must satisfy the passing thresholds of all mandatory task-specific assessment topics (graded strictly server-side).
+   - Candidates who fail any prerequisite receive a deterministic ineligibility status with an explicit blocking reason. **Ineligible candidates are never overridden by machine-learning predictions.**
 
-2. **Stage 2 — Machine Learning Task Suitability Advisory Engine:**
-   - Evaluates only Stage 1-eligible candidates to predict task-specific success probability $P(\text{Suitability})$.
-   - Uses an L2-regularized Logistic Regression pipeline (`StandardScaler` + `LogisticRegression`, $\tau = 0.60$) trained on candidate–task interaction features.
-   - Provides workforce officers with a calibrated continuous suitability score, advisory tiers (`Strong Fit` $\ge 0.60$, `Moderate Fit` $[0.48, 0.60)$, `Needs Review` $< 0.48$), and transparent factor-level explanations to assist human task allocation without automating high-stakes exclusion.
+2. **Stage 2 — Machine Learning Task Suitability Advisory Engine (`VerifyMesh_Stage2_Suitability_LR_v3`):**
+   - Evaluates **only** Stage 1-eligible candidates to predict task-specific success probability $P(\text{task\_success} = 1)$.
+   - Uses an L2-regularized **Logistic Regression v3** pipeline (`ColumnTransformer(StandardScaler)` + `LogisticRegression(C=0.5, penalty='l2', solver='lbfgs')`) trained on `5` non-redundant candidate–task interaction features (`verifymesh_stage2_suitability_pipeline_v3.joblib`).
+   - Provides Workforce Officers with a calibrated continuous suitability score, advisory tiers (`Strong Fit` $\ge 0.60$, `Moderate Fit` $[0.48, 0.60)$, `Needs Review` $< 0.48$), and factor-level explanations to support human task allocation decisions. **Final assignment authority always remains with the human Workforce Officer.**
 
 ---
 
-## 2. System Architecture & Workflow
+## 2. System Architecture, Roles & Workflow
 
-VerifyMesh strictly decouples **deterministic qualification enforcement** from **statistical suitability prediction**:
+### Role-Based Access Control (Three Roles)
+
+VerifyMesh enforces strict server-side separation of duties across three application roles (plus a tokenized public supervisor reference verification portal):
+
+- **Agent (`/dashboard`, `/profile`, `/tasks`, `/agent/assessment/*`):**
+  - Registers via Email + OTP verification or Google OAuth, manages personal profile, declares skills and category specialisations (`agent_skills`, `agent_categories`), submits work experience with supervisor references, submits certifications (`credential_url` and/or secure PDF/JPG/PNG supporting documents), completes timed topic assessments, submits in-app retake appeals when locked out, discovers tasks with advisory skill-relevance scores, and applies to eligible tasks.
+- **Workforce Officer (`/workforce/dashboard`, `/workforce/tasks/create`, `/workforce/tasks/:taskId/edit`):**
+  - Reviews and approves/rejects pending certifications (with secure inspection of uploaded certificate documents), audits work experience and supervisor responses, reviews assessment retake requests (`GRANT_EXTRA_ATTEMPT` or `DENY`), authors tasks linked to the central skills catalogue, evaluates Stage 1 prerequisites alongside Stage 2 ML suitability predictions, schedules live verification checks, and assigns eligible applicants (with mandatory audited justification if overriding an advisory ML threshold).
+- **Platform Administrator (`/platform-admin/dashboard`):**
+  - Governs platform security and oversight: manages user accounts/roles/suspensions (with anti-lockout guards), streams MySQL `audit_logs`, monitors and revokes active user sessions, oversees credential verification governance statistics, administers the central `skills` catalogue, monitors system health, audits assessments, and inspects live ML Model v3 governance metrics.
 
 ```mermaid
 graph TD
-    A([Agent / Candidate]) -->|1. Registers & Submits Credentials| B[Profile, Work History & Supervisor Contacts]
-    B -->|2. Admin Reviews & Supervisor Reference Loop| C[(MySQL 8.0 Database)]
-    A -->|3. Completes Multi-Topic Assessment Battery| D[Exam Scoring Engine]
-    D -->|4. Persists Topic Scores & Sub-Scores| C
-    
+    A([Agent]) -->|1. Registers & Authenticates<br/>HMAC-SHA256 Session Token| B[Profile, Skills, Experience & Cert Uploads]
+    B -->|2. Workforce Officer Reviews Evidence<br/>& Supervisor Reference Loop| C[(MySQL 8.0 Database)]
+    A -->|3. Completes Timed Topic Assessments| D[Server-Side Scoring Engine]
+    D -->|4. Persists Attempt & Topic Results| C
+
     subgraph Stage 1: Deterministic Eligibility Engine
-        C -->|5. Read Candidate Profile & Task Requirements| E{Stage 1 Hard Gate Evaluation}
-        E -->|Checks: Min Exp, Mandatory Certs, Exam Thresholds| F{All Gates Satisfied?}
-        F -->|No: Missing Cert / Exp Deficit / Exam Below Pass| G[Status: Ineligible / Prerequisite Deficit]
+        C -->|5. Evaluate Verified Exp, Certs & Topic Floors| E{Stage 1 Hard Gate}
+        E -->|Fails Any Prerequisite| F[Ineligible / Explicit Blocking Reason]
     end
-    
+
     subgraph Stage 2: ML Advisory Suitability Engine
-        F -->|Yes: Stage 1 Verified| H[Assemble 5 Candidate-Task Interaction Features]
-        H -->|6. Feature Vector: Margin, Weakest Link, Exp Surplus, Breadth, Tier| I[L2 Logistic Regression Pipeline<br/>verifymesh_stage2_suitability_pipeline_v2.joblib]
-        I -->|7. Predicted P_Suitability & Advisory Tier| J[Workforce Officer / Admin Dashboard]
-        J -->|8. Human-in-the-Loop Task Assignment| K[Status: Ready to Apply / Assigned]
+        E -->|All Prerequisites Met| G[Build 5 Non-Redundant v3 Features]
+        G -->|6. Logistic Regression v3 Pipeline<br/>verifymesh_stage2_suitability_pipeline_v3.joblib| H[Suitability Probability & Contributing Factors]
+        H -->|7. Advisory Ranking & Explanations| I[Workforce Officer Dashboard]
+        I -->|8. Human Assignment Decision| J[Assigned / Task In Progress]
     end
+
+    C <-->|Governance, Audit Logs & Session Control| K([Platform Administrator])
 ```
-
-### High-Level End-to-End Workflow
-
-1. **Agent Registration & Profile Setup:** Agents create accounts, authenticate locally or via Google OAuth, and submit work history and credentials.
-2. **Credential & Supervisor Verification:** Platform administrators inspect uploaded documentation and dispatch tokenized reference verification links to previous supervisors.
-3. **Standardized Assessment Battery:** Agents complete timed, standardized examinations covering Communication, Product Knowledge, Sales Skill, and Customer Support.
-4. **Stage 1 Prerequisite Evaluation:** When an agent views or applies for a published task, the deterministic engine validates tenure, mandatory certifications, and topic exam floors.
-5. **Stage 2 Feature Assembly & ML Scoring:** For eligible candidates, the backend derives 5 interaction features (competency margin, weakest-link deficit, experience surplus, certification breadth, and difficulty tier) and executes inference.
-6. **Advisory Allocation Decision:** The Workforce Officer reviews the candidate's verified record, deterministic eligibility status, and Stage 2 suitability recommendation.
 
 ---
 
 ## 3. Machine Learning Architecture & Reproducibility
 
-VerifyMesh maintains complete separation between **offline research/training pipelines** and **lightweight production runtime inference**.
+VerifyMesh maintains complete separation between **offline research/benchmarking pipelines** under `ml/` and **deterministic runtime inference** in `src/`.
 
-### Model Specifications (`VerifyMesh_Stage2_Suitability_LR_v2`)
+### Active Model Specifications (`VerifyMesh_Stage2_Suitability_LR_v3`)
 
 | Parameter | Specification |
 | :--- | :--- |
-| **Model Type** | Scikit-Learn `Pipeline` (`StandardScaler` + `LogisticRegression(C=0.5, penalty='l2', solver='lbfgs')`) |
-| **Active Model Artifact** | [`ml/models/verifymesh_stage2_suitability_pipeline_v2.joblib`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/models/verifymesh_stage2_suitability_pipeline_v2.joblib) (2.6 KB) |
-| **Model Metadata** | [`ml/metadata/verifymesh_stage2_metadata_v2.json`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/metadata/verifymesh_stage2_metadata_v2.json) |
-| **Operational Threshold** | $\tau = 0.60$ ($P(\text{Suitability}) \ge 0.60 \implies \text{Strong Fit}$) |
+| **Model Type** | Scikit-Learn `Pipeline` (`ColumnTransformer(StandardScaler)` + `LogisticRegression(C=0.5, penalty='l2', solver='lbfgs', max_iter=1000)`) |
+| **Model Selection Rationale** | Outperformed `RandomForestClassifier` (`Random_Forest_v3`) and `Dummy_Majority` on Scenario B grouped CV across ROC-AUC, PR-AUC, Brier Score, Log-Loss, ECE, and Balanced Accuracy while offering exact linear factor explainability. |
+| **Active Model Artifact** | [`ml/models/verifymesh_stage2_suitability_pipeline_v3.joblib`](ml/models/verifymesh_stage2_suitability_pipeline_v3.joblib) (`SHA-256: 2897f781217895e6d7b285769132022e943e4ed9925e50a4e92938febc30f745`) |
+| **Model Metadata** | [`ml/metadata/verifymesh_stage2_metadata_v3.json`](ml/metadata/verifymesh_stage2_metadata_v3.json) & [`docs/STAGE2_V3_MODEL_CARD.md`](docs/STAGE2_V3_MODEL_CARD.md) |
+| **Training Dataset** | Scenario B synthetic simulation (`ml/experiments/stage2_refinement/scenario_b_data/task_suitability_training_v3.csv`, $N = 4,675$ Stage 1-eligible pairs across $1,924$ applicants and $30$ tasks; `62.61%` positive rate) |
+| **Operational Threshold** | $\tau = 0.60$ (selected via inner grouped OOF CV maximizing Macro F1 subject to Positive Precision $\ge 0.68$) |
 | **Advisory Tiers** | `Strong Fit` ($\ge 0.60$), `Moderate Fit` ($[0.48, 0.60)$), `Needs Review` ($< 0.48$) |
-| **Cross-Validation Scheme** | 5 Seeds $\times$ 5 Folds = 25 Outer Folds (Held-out Applicant Grouping) |
-| **Held-Out ROC-AUC** | **0.6772 ± 0.0203** (91.2% of the theoretical 0.7427 Oracle ceiling) |
-| **Held-Out Positive Precision** | **71.96%** |
-| **Held-Out Positive Recall** | **73.71%** |
-| **Held-Out Positive F1** | **0.7280** |
+| **Cross-Validation Scheme** | 5 Seeds $\times$ 5 Folds = 25 Outer Folds (`StratifiedGroupKFold` grouped on `applicant_id`) |
+| **Held-Out ROC-AUC** | **0.6767 ± 0.0177** (`Dummy_Majority = 0.5000`; `Random_Forest_v3 = 0.6720 ± 0.0183`) |
+| **Held-Out PR-AUC (Average Precision)** | **0.7568 ± 0.0148** (`Dummy_Majority = 0.6261`; `Random_Forest_v3 = 0.7508 ± 0.0167`) |
+| **Brier Score / 10-Bin ECE** | **0.2115 ± 0.0039** / **0.0317 ± 0.0094** |
+| **At $\tau = 0.60$ (Precision / Recall / Macro F1)** | **72.52%** / **71.48%** / **0.6297** (`Balanced Accuracy = 63.05%`) |
 
-### Feature Contract (5 Interaction Dimensions)
+> [!NOTE]
+> **Synthetic Training Data Disclosure:** Stage 2 v3 was trained on Scenario B simulated workforce pairs (`ml/experiments/stage2_refinement/scenario_b_data/`) and has not yet been validated against real-world post-assignment employee outcomes. Runtime outputs and UI badges explicitly display this disclosure.
 
-The production inference pipeline (`src/task_suitability_inference.py`) and feature engineering module (`src/stage2_feature_engineering.py`) construct exactly **5 interaction features**:
+### Feature Contract (`STAGE2_V3_FEATURES` — 5 Non-Redundant Interaction Features)
 
-| Index | Feature Name | Mathematical Definition | Domain Significance |
-|---:|---|---|---|
-| 0 | `weighted_competency_margin` | $\sum_{i} w_i \cdot (\text{score}_i - \text{min\_req}_i)$ | Category-weighted competency surplus across relevant skill domains. |
-| 1 | `min_skill_margin` | $\min_{i} (\text{score}_i - \text{min\_req}_i)$ | Narrowest margin across all evaluated competency dimensions. |
-| 2 | `weakest_link_deficit` | $\min(0.0, \text{min\_skill\_margin})$ | Isolates sub-threshold competency bottlenecks; zero when all skills exceed floor. |
-| 3 | `exp_surplus_tanh` | $\tanh\left(\frac{\text{verified\_months} - \text{task\_min\_exp}}{12.0}\right)$ | Bounded $[-1.0, 1.0]$ measure of experience surplus with diminishing returns. |
-| 4 | `difficulty_tier` | $1.0$ (Low), $2.0$ (Medium), $3.0$ (High) | Task complexity tier matching cognitive and technical demand. |
+Computed identically for training and live inference by [`src/stage2_feature_engineering.py`](src/stage2_feature_engineering.py):
 
-### Research Artifacts & Reproducibility
+| Index | Feature Name | Domain Significance | Standardized Coef ($\beta_j$) |
+|---:|---|---|---:|
+| 0 | `weighted_skill_margin` | Category-weighted competency surplus across task-required topics relative to cutoffs. | `+0.1388` |
+| 1 | `min_skill_margin` | Smallest individual competency margin across required topics and overall pass mark (bottleneck depth). | `+0.3568` |
+| 2 | `deficit_competencies_ratio` | Proportion of required competencies below passing cutoff in `[0.0, 1.0]` (deficit breadth; replaced collinear `weakest_link_deficit`). | `-0.0546` |
+| 3 | `exp_surplus_tanh` | Saturating relevant verified experience surplus: $\tanh((\text{exp} - \text{min\_exp}) / 12.0)$ in `[-1.0, 1.0]`. | `+0.2420` |
+| 4 | `difficulty_tier` | Ordinal task difficulty tier ($1.0 =$ Low, $2.0 =$ Medium, $3.0 =$ High). | `-0.3104` |
 
-The complete experimental lineage, dataset generators, and Chapter 5 benchmark scripts are preserved under `ml/`:
+### Research & Reproducibility Scripts
 
-- **Synthetic Generator:** [`ml/experiments/task_specific_synthetic_data/generate_synthetic_dataset.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/experiments/task_specific_synthetic_data/generate_synthetic_dataset.py)
-- **Experimental Notebook:** [`ml/notebooks/VerifyMesh_Task_Suitability_Experiment.ipynb`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/notebooks/VerifyMesh_Task_Suitability_Experiment.ipynb)
-- **Phase 1 Model Benchmark:** [`ml/experiments/stage2_refinement/run_phase1_benchmark.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/experiments/stage2_refinement/run_phase1_benchmark.py)
-- **Phase 2 Scenario Comparison:** [`ml/experiments/stage2_refinement/run_phase2_scenario_comparison.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/experiments/stage2_refinement/run_phase2_scenario_comparison.py)
-- **Phase 3 Calibration & Serialization:** [`ml/experiments/stage2_refinement/run_phase3_calibration_and_serialization.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/experiments/stage2_refinement/run_phase3_calibration_and_serialization.py)
-- **Phase 3 Final Audit:** [`ml/experiments/stage2_refinement/run_phase3_final_audit.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/ml/experiments/stage2_refinement/run_phase3_final_audit.py)
+- **Phase 5 Training, Benchmark & Metadata Export:** [`ml/experiments/stage2_refinement/train_and_serialize_stage2_v3.py`](ml/experiments/stage2_refinement/train_and_serialize_stage2_v3.py)
+- **Synthetic Data Generator:** [`ml/experiments/task_specific_synthetic_data/generate_synthetic_dataset.py`](ml/experiments/task_specific_synthetic_data/generate_synthetic_dataset.py)
+- **Experimental Notebook:** [`ml/notebooks/VerifyMesh_Task_Suitability_Experiment.ipynb`](ml/notebooks/VerifyMesh_Task_Suitability_Experiment.ipynb)
+- **Phase 1–3 Benchmark Scripts:** `ml/experiments/stage2_refinement/run_phase1_benchmark.py`, `run_phase2_scenario_comparison.py`, `run_phase3_final_audit.py`
 
 ---
 
 ## 4. Repository Structure
 
 ```text
-VerifyMesh/
+Verify_Mesh/
 ├── .env.example                     # Sanitized environment template (no secrets)
-├── .gitignore                       # Production gitignore (virtual envs, node_modules, caches)
-├── LICENSE                          # MIT Open-Source License
-├── README.md                        # Master project documentation (this file)
-├── VerifyMesh_System_Test_Report.md # Chapter 5.7 Comprehensive System Test Report
-├── requirements.txt                 # Pinned Python dependencies manifest
+├── README.md                        # Master project documentation
+├── requirements.txt                 # Python dependencies manifest
 │
-├── ml/                              # Machine Learning research, models & experiments
-│   ├── models/                      # Authoritative Stage 2 model (pipeline v2 .joblib)
-│   ├── metadata/                    # Model architecture and threshold metadata (v2 .json)
-│   ├── notebooks/                   # Reproducible research notebook (.ipynb)
-│   ├── experiments/                 # Synthetic data generators, benchmark suites, and reports
-│   │   ├── task_specific_synthetic_data/
-│   │   └── stage2_refinement/
-│   ├── outputs/                     # Visualizations, ROC curves, calibration charts
-│   └── README.md                    # In-depth ML architecture and experimental documentation
+├── ml/                              # Machine Learning experiments, models & metadata
+│   ├── README.md                    # ML architecture and benchmark documentation
+│   ├── models/                      # Active v3 pipeline + preserved v2/v1 historical artifacts
+│   ├── metadata/                    # Active v3 JSON metadata + preserved historical metadata
+│   ├── notebooks/                   # Reproducible Jupyter notebook & Appendix A8 plots
+│   ├── outputs/chapter5/            # Figures & tables for Chapter 5
+│   └── experiments/                 # Synthetic data & Phase 1–5 benchmark scripts
 │
 ├── backend/                         # Flask REST API backend
-│   ├── app.py                       # Application entry point and route registration
-│   ├── config.py                    # Environment-driven configuration and JWT validation
-│   ├── db.py                        # Database connection pool and SQL service queries
-│   ├── auth_routes.py               # Authentication (JWT, Google OAuth, Email verification)
-│   ├── competency_routes.py         # Assessment, profile, and agent-facing endpoints
-│   ├── admin_routes.py              # Workforce Officer management, task creation, and ML reviews
-│   ├── email_service.py             # SMTP verification and notification service
-│   ├── schema.sql                   # Authoritative MySQL database DDL schema
-│   └── migrations/                  # Incremental database migrations (002–006)
-│       ├── migrate_002_assessment_integrity.py
-│       ├── migrate_003_assessment_topics_framework.py
-│       ├── migrate_004_binary_eligibility_alignment.py
-│       ├── migrate_005_supervisor_reference_loop.py
-│       └── migrate_006_task_multi_certifications.py
+│   ├── app.py                       # Flask application factory & blueprint registration
+│   ├── config.py                    # Environment config, session & upload security policies
+│   ├── db.py                        # MySQL data access, deterministic eligibility & task logic
+│   ├── auth_routes.py               # HMAC-SHA256 session tokens, Email OTP, Google OAuth
+│   ├── session_manager.py           # Server-side MySQL session tracking, inactivity & revocation
+│   ├── competency_routes.py         # Agent endpoints (profile, certs, skills, assessments, tasks)
+│   ├── admin_routes.py              # Workforce Officer endpoints (tasks, verifications, reviews)
+│   ├── platform_admin_routes.py     # Platform Admin endpoints (governance, sessions, ML, audit logs)
+│   ├── file_security.py             # Magic-byte validation & UUID certificate storage utilities
+│   ├── skills_and_docs.py           # Skills catalogue, task matching & governance aggregates
+│   ├── retake_requests.py           # In-app assessment retake appeal & officer review workflow
+│   ├── email_service.py             # SMTP OTP, supervisor reference & password reset emails
+│   ├── schema.sql                   # Base MySQL schema
+│   └── migrations/                  # Incremental database migrations (002–018)
 │
-├── frontend/                        # React 19 / Vite / Tailwind CSS web application
-│   ├── package.json                 # Node.js dependencies manifest
-│   ├── vite.config.js               # Vite frontend build configuration
-│   ├── index.html                   # HTML entry point
+├── frontend/                        # React 19 / Vite 8 / Tailwind CSS 4 client
+│   ├── package.json
 │   └── src/
-│       ├── pages/                   # AgentDashboard, AdminDashboard, ProfilePage, CreateTask, etc.
-│       ├── components/              # Modals (TaskModal, HelpModal, CompetencyDetailsModal, Auth)
-│       ├── context/                 # AuthContext session state provider
-│       └── services/                # Axios API service clients (adminService, api, workforceService)
+│       ├── pages/                   # AgentDashboard, ProfilePage, AssessmentPage, CreateTaskPage, AdminDashboard, PlatformAdminDashboard, etc.
+│       ├── components/              # Auth, common (ActiveSessionsPanel, ChangePasswordPanel, SessionWarningModal), dashboard modals, ui
+│       ├── context/                 # AuthContext & ThemeContext
+│       └── services/                # Native fetch/XHR API client (api.js) & domain services
 │
-├── src/                             # Core Python domain logic & inference engines
-│   ├── eligibility_engine.py        # Stage 1 deterministic qualification gatekeeper
-│   ├── stage2_feature_engineering.py# Stage 2 5-feature calculation and explanation generator
-│   └── task_suitability_inference.py# Stage 2 production model loader and inference engine
+├── src/                             # Shared Stage 2 ML inference package
+│   ├── stage2_feature_engineering.py# Single source of truth for Stage 2 feature calculation & explanations
+│   └── task_suitability_inference.py# Stage 2 LR v3 pipeline loader & inference engine
 │
-├── tests/                           # Complete automated test suite
-│   ├── test_system_suite.py         # 23 end-to-end system integration tests (TC001–TC023)
-│   ├── test_task_management.py      # Task creation, requirements, and application lifecycle tests
-│   ├── test_create_task_restructuring.py # Create Task form restructuring & validation tests
-│   ├── test_supervisor_reference_loop.py # Multi-supervisor tokenized reference verification tests
-│   ├── test_exam_workflow.py        # Multi-topic examination and attempt integrity tests
-│   ├── test_competency_consistency.py # Competency calculation and consistency tests
-│   └── test_exam_pass_thresholds.py # Deterministic pass/fail boundary tests
-│
-└── docs/                            # Architectural specifications and audit documentation
-    ├── repository/                  # Git forensics, file inventory, dependency audit, security reports
-    └── testing/                     # Test plans, execution logs, and verification summaries
+├── tests/                           # Python unittest suites (RBAC, eligibility, uploads, skills, retakes, ML)
+└── docs/                            # Model Card, handover notes, testing & repository docs
 ```
 
 ---
@@ -178,79 +161,27 @@ VerifyMesh/
 ## 5. Setup & Installation Guide
 
 ### Prerequisites
-- **Python:** 3.10, 3.11, or 3.12
-- **Node.js:** 18.x or 20.x (with `npm`)
-- **Database:** MySQL Server 8.0 or higher
-- **Git**
+- **Python:** 3.10+ (developed with 3.13)
+- **Node.js:** 18.x / 20.x+ (with `npm`)
+- **Database:** MySQL Server 8.0+
 
----
-
-### Step 1: Clone Repository & Configure Environment
-
+### Step 1: Configure Environment
 ```bash
-git clone https://github.com/Daniel-Obuya/VerifyMesh.git
-cd VerifyMesh
-
-# Copy environment template
 cp .env.example .env
 ```
+Configure MySQL credentials, `SECRET_KEY` (used for signing HMAC-SHA256 session tokens), optional `GOOGLE_CLIENT_ID`, and SMTP settings inside `.env`.
 
-Configure your local MySQL credentials and JWT secret in `.env`:
-```ini
-SECRET_KEY=generate_a_secure_random_32_byte_string
-DB_HOST=localhost
-DB_PORT=3306
-DB_USER=root
-DB_PASSWORD=your_mysql_password
-DB_NAME=verifymesh_db
-```
-
----
-
-### Step 2: Set Up Python Virtual Environment
-
-**Windows PowerShell:**
+### Step 2: Python Virtual Environment
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install --upgrade pip
 pip install -r requirements.txt
 ```
-
-**Linux / macOS:**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
----
 
 ### Step 3: MySQL Database Initialization & Migrations
-
-Ensure that MySQL Server is running locally on port `3306`. Create the database and import the authoritative schema:
-
-```sql
-CREATE DATABASE verifymesh_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-```
-
-Import schema and apply all incremental migrations:
-```powershell
-mysql -u root -p verifymesh_db < backend/schema.sql
-
-# Apply database migrations
-python backend/migrations/migrate_002_assessment_integrity.py
-python backend/migrations/migrate_003_assessment_topics_framework.py
-python backend/migrations/migrate_004_binary_eligibility_alignment.py
-python backend/migrations/migrate_005_supervisor_reference_loop.py
-python backend/migrations/migrate_006_task_multi_certifications.py
-```
-
----
+Create `verifymesh_db`, import `backend/schema.sql`, and execute the migrations in `backend/migrations/` (`002` through `018`).
 
 ### Step 4: Install & Build Frontend Client
-
 ```powershell
 cd frontend
 npm install
@@ -258,98 +189,67 @@ npm run build
 cd ..
 ```
 
----
-
-### Step 5: Start the Development Servers
-
-**Terminal 1 — Flask API Backend:**
+### Step 5: Run Development Servers
 ```powershell
-# In project root with .venv activated
-python backend/app.py
-```
-*API runs at `http://127.0.0.1:5000` with health check at `http://127.0.0.1:5000/api/health`.*
+# Terminal 1 — Flask API (http://127.0.0.1:5000, health at /api/health)
+.\.venv\Scripts\python.exe backend\app.py
 
-**Terminal 2 — React / Vite Frontend:**
-```powershell
+# Terminal 2 — React / Vite Client (http://localhost:5173)
 cd frontend
 npm run dev
 ```
-*Web client runs at `http://localhost:5173`.*
 
 ---
 
-## 6. Seeded Demonstration Accounts
+## 6. Authentication, Session Model & API Overview
 
-The database schema and seeds provide default accounts for verification and testing:
+VerifyMesh authenticates requests using **HMAC-SHA256 signed session-bound bearer tokens** (`base64url(payload).hmac_hex`) issued by `backend/auth_routes.py` and bound to live records in MySQL `user_sessions` via `backend/session_manager.py`. Unlike purely stateless tokens, every request validates both the HMAC signature and active session status—enabling immediate revocation and role-specific inactivity timeouts (**15 min** Platform Admin, **20 min** Workforce Officer, **30 min** Agent; **8 hr** absolute cap).
 
-| Role | Email | Password | Description |
-|:--- |:--- |:--- |:--- |
-| **Agent** | `alex.morgan@university.edu` | `password123` | Pre-configured test agent with sample work history, credentials, and exam scores. |
-| **Workforce Officer / Admin** | `admin@verifymesh.io` | `password123` | Platform administrator with credential verification, task authoring, and suitability review privileges. |
+### Core Endpoints by Blueprint
 
-> [!WARNING]
-> These credentials are for local development and academic demonstration only. Never deploy default credentials in a production environment.
+| Blueprint | Method & Endpoint | Role Access | Purpose |
+| :--- | :--- | :---: | :--- |
+| **System** | `GET /api/health` | Public | MySQL health + runtime Stage 2 LR v3 metadata & SHA-256 |
+| **Auth** | `POST /api/auth/register`, `/verify-email`, `/login`, `/google`, `/forgot-password` | Public | Account signup + Email OTP, Google OAuth, password reset, session login |
+| **Auth** | `POST /api/auth/logout`, `/change-password`, `GET /api/auth/sessions` | Authenticated | Session termination, credential updates, active device management |
+| **Agent** | `GET/PUT /api/competency/profile`, `POST /api/competency/certifications`, `GET /api/competency/certifications/<id>/document` | Agent | Profile editing, URL/document certification uploads, IDOR-safe file retrieval |
+| **Agent** | `GET/POST/DELETE /api/competency/profile/skills`, `PUT /api/competency/profile/categories` | Agent | Self-declared skills catalogue management & category specialisations |
+| **Agent** | `GET /api/competency/tasks`, `POST /api/competency/tasks/<id>/apply` | Agent | Stage 1 eligibility evaluation, advisory skill match, gated task applications |
+| **Agent** | `POST /api/competency/topics/<id>/start-attempt`, `/submit`, `/retake-request` | Agent | Timed topic assessments, server-side grading, in-app retake appeals |
+| **Workforce Officer** | `GET/POST/PUT /api/admin/tasks`, `GET /api/admin/tasks/<id>/applications` | Workforce Officer | Task authoring, Stage 1 + Stage 2 ML applicant review & staffing assignment |
+| **Workforce Officer** | `GET /api/admin/verifications`, `GET .../certifications/<id>/document`, `POST .../review`, `GET/POST /api/admin/retake-requests` | Workforce Officer | Evidence inspection, credential/experience verification, retake appeal decisions |
+| **Platform Admin** | `GET /api/platform-admin/overview`, `/users`, `/audit-logs`, `/sessions`, `/credentials/governance`, `GET/POST/PUT /api/platform-admin/skills`, `GET /api/platform-admin/ml-model` | Platform Admin | Governance telemetry, user/session control, audit logs, skills catalogue, ML governance |
 
----
-
-## 7. Key API Endpoints Overview
-
-| Blueprint | Method | Endpoint | Access | Description |
-|:--- |:---: |:--- |:---: | :--- |
-| **System** | `GET` | `/api/health` | Public | System status, database health, and ML model loaded flag. |
-| **Auth** | `POST` | `/api/auth/register` | Public | Registers a new agent profile and initiates email verification. |
-| **Auth** | `POST` | `/api/auth/verify-email` | Public | Validates OTP verification code and activates user account. |
-| **Auth** | `POST` | `/api/auth/login` | Public | Authenticates credentials and returns signed session token. |
-| **Competency** | `GET` | `/api/competency/profile` | Agent | Retrieves agent profile, credentials, and readiness metrics. |
-| **Competency** | `PUT` | `/api/competency/profile` | Agent | Updates personal bio and contact information. |
-| **Competency** | `POST` | `/api/competency/experiences` | Agent | Submits employment record for administrative verification. |
-| **Competency** | `POST` | `/api/competency/certifications` | Agent | Submits certification document for review. |
-| **Competency** | `POST` | `/api/competency/evaluate` | Agent | Executes Stage 1 deterministic eligibility evaluation. |
-| **Competency** | `GET` | `/api/competency/tasks` | Agent | Retrieves published tasks with real-time deterministic eligibility states. |
-| **Competency** | `POST` | `/api/competency/tasks/<id>/apply`| Agent | Submits task application after Stage 1 server-side validation. |
-| **Admin** | `GET` | `/api/admin/overview` | Admin | Platform-wide operational metrics and recent activities. |
-| **Admin** | `GET` | `/api/admin/agents` | Admin | Candidate roster with competency status filter. |
-| **Admin** | `GET` | `/api/admin/tasks` | Admin | Full task catalog with configured prerequisites. |
-| **Admin** | `POST` | `/api/admin/tasks` | Admin | Creates a task with multi-certification and topic requirements. |
-| **Admin** | `GET` | `/api/admin/verifications` | Admin | Queue of pending experience and certification submissions. |
-| **Admin** | `PUT` | `/api/admin/verifications/certifications/<id>` | Admin | Approves or rejects submitted certification with reason. |
-| **Workforce** | `GET` | `/api/workforce/tasks/<id>/suitability` | Admin | Stage 2 ML suitability ranking for eligible applicants. |
+*(Note: Legacy `POST /api/competency/evaluate` is explicitly retired with `HTTP 410` because eligibility is always evaluated server-side per agent–task pair.)*
 
 ---
 
-## 8. Automated Testing & Verification Suite
+## 7. Automated Testing & Technology Stack
 
-VerifyMesh contains an extensive automated test suite covering end-to-end integration, Stage 1 eligibility, Stage 2 ML inference contracts, task restructuring, and supervisor reference loops:
+Run targeted or full `unittest` suites from the project root with `.venv` active (note: live MySQL and frontend build checks require local MySQL running):
 
 ```powershell
-python -m unittest discover -s tests -p "test_*.py"
+# Feature engineering & Stage 2 inference parity
+.\.venv\Scripts\python.exe -m unittest tests\test_phase3_feature_engineering.py -v
+
+# Certificate uploads, IDOR/RBAC, skills integration & task matching
+.\.venv\Scripts\python.exe -m unittest tests\test_cert_docs_and_skills_integration.py -v
+
+# In-app assessment retake appeal & Workforce Officer approval workflow
+.\.venv\Scripts\python.exe -m unittest tests\test_retake_requests.py -v
+
+# Frontend production bundle check
+npm --prefix frontend run build
 ```
 
-| Test Suite | File | Coverage Scope | Status |
-| :--- | :--- | :--- | :---: |
-| **System Test Suite** | [`tests/test_system_suite.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_system_suite.py) | End-to-end integration (Auth, DB, Stage 2 ML contracts, Role Security) | **PASS** |
-| **Task Management** | [`tests/test_task_management.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_task_management.py) | Task creation, multi-topic prerequisites, and applications | **PASS** |
-| **Create Task Restructuring** | [`tests/test_create_task_restructuring.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_create_task_restructuring.py) | Form validation, certification requirements, topic thresholds | **PASS** |
-| **Supervisor Reference Loop** | [`tests/test_supervisor_reference_loop.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_supervisor_reference_loop.py) | Token generation, supervisor submission, tenure calculation | **PASS** |
-| **Exam Workflow** | [`tests/test_exam_workflow.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_exam_workflow.py) | Multi-topic battery, timer enforcement, attempt integrity | **PASS** |
-| **Competency Consistency** | [`tests/test_competency_consistency.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_competency_consistency.py) | Competency aggregation, margin calculation, score consistency | **PASS** |
-| **Threshold Boundaries** | [`tests/test_exam_pass_thresholds.py`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/tests/test_exam_pass_thresholds.py) | Deterministic pass/fail scoring logic and edge cases | **PASS** |
+### Verified Technology Stack
+- **Frontend Client:** React 19 (`^19.2.8`), Vite 8 (`^8.3.0`), React Router 7 (`^7.18.4`), Tailwind CSS 4 (`^4.3.3`), Lucide React, `@react-oauth/google`, native `fetch` / `XMLHttpRequest` (`frontend/src/services/api.js`)
+- **Backend API:** Python 3, Flask (`>=3.0.0`), Flask-CORS, PyMySQL (`>=1.1.0`), Werkzeug Security (PBKDF2 password hashing), `google-auth`, HMAC-SHA256 session-bound tokens
+- **Database:** MySQL 8.0+ (InnoDB, ACID transactions, normalized relational schema)
+- **Machine Learning:** Scikit-Learn (`>=1.4.0`), Joblib, Pandas, NumPy, Matplotlib, Seaborn
 
 ---
 
-## 9. Technology Stack
+## 8. License & Academic Context
 
-- **Frontend Client:** React 19, Vite 5, React Router 6, Tailwind CSS 3, Lucide React, Axios
-- **Backend API:** Python 3.10+, Flask 3.0+, PyMySQL (Connection Pooling), Werkzeug Security, itsdangerous
-- **Database:** MySQL 8.0+ (InnoDB, UTF-8 Unicode, ACID-compliant relational persistence)
-- **Machine Learning:** Scikit-Learn 1.4+, Joblib, Pandas, NumPy, Matplotlib, Seaborn
-- **Quality Assurance:** Python `unittest` framework, Vite build verification
-- **License:** MIT License
-
----
-
-## 10. License & Academic Context
-
-This project is licensed under the **MIT License** — see the [`LICENSE`](file:///c:/Users/DANIEL/Desktop/Verify_Mesh/LICENSE) file for details.
-
-VerifyMesh was developed as an undergraduate Computer Science capstone research project at **Strathmore University**. It provides an empirical reference implementation for intelligent, fraud-resistant workforce credential verification and decoupled task allocation.
+Licensed under the **MIT License** (see [`LICENSE`](LICENSE)). Developed as an undergraduate Computer Science capstone project at **Strathmore University**.

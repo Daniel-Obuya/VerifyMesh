@@ -21,6 +21,7 @@ This script implements Phase 5 of the Stage 2 ML Suitability Model hardening:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import platform
@@ -40,16 +41,15 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     balanced_accuracy_score,
     brier_score_loss,
     confusion_matrix,
     f1_score,
     log_loss,
-    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
-    auc,
 )
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
@@ -198,9 +198,8 @@ def evaluate_models_grouped_cv(
                 preds_60 = (probs >= 0.60).astype(int)
                 preds_50 = (probs >= 0.50).astype(int)
 
-                # Precision-Recall AUC
-                precision_pts, recall_pts, _ = precision_recall_curve(y_val, probs)
-                pr_auc = auc(recall_pts, precision_pts)
+                # Precision-Recall AUC via Average Precision (avoids constant-predictor trapezoidal bias)
+                pr_auc = average_precision_score(y_val, probs)
 
                 fold_records.append({
                     "model": model_name,
@@ -245,6 +244,14 @@ def evaluate_models_grouped_cv(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="VerifyMesh Stage 2 v3 Evaluation & Serialization")
+    parser.add_argument(
+        "--preserve-model",
+        action="store_true",
+        help="Regenerate evaluation metrics and metadata while preserving the existing serialized v3 model and training CSV if present.",
+    )
+    args = parser.parse_args()
+
     print("=" * 80)
     print("VERIFYMESH — PHASE 5: RETRAIN, BENCHMARK & SERIALIZE STAGE 2 MODEL V3")
     print("=" * 80)
@@ -272,11 +279,15 @@ def main() -> None:
     assert null_counts.sum() == 0, f"Found nulls in features:\n{null_counts}"
     print(f"Verified 0 missing values across all Stage 2 v3 features: {STAGE2_V3_FEATURES}")
 
-    # Save rebuilt training dataset
+    # Save rebuilt training dataset (or preserve existing if --preserve-model is set)
     rebuilt_path = SCENARIO_B_DIR / REBUILT_DATASET_FILENAME
-    df_engineered.to_csv(rebuilt_path, index=False)
-    rebuilt_sha256 = compute_sha256(rebuilt_path)
-    print(f"Saved rebuilt training dataset to: {rebuilt_path} (SHA-256: {rebuilt_sha256})")
+    if args.preserve_model and rebuilt_path.exists():
+        rebuilt_sha256 = compute_sha256(rebuilt_path)
+        print(f"Preserved existing training dataset at: {rebuilt_path} (SHA-256: {rebuilt_sha256})")
+    else:
+        df_engineered.to_csv(rebuilt_path, index=False)
+        rebuilt_sha256 = compute_sha256(rebuilt_path)
+        print(f"Saved rebuilt training dataset to: {rebuilt_path} (SHA-256: {rebuilt_sha256})")
 
     # 2. Audit Target Labels and Simulation Parameters
     print("\n--- STEP 2: TARGET LABEL AUDIT ---")
@@ -345,11 +356,19 @@ def main() -> None:
     print(f"  FN={fn_50:,} | TP={tp_50:,}")
     print(f"  Precision: {prec_50:.4f} | Recall: {rec_50:.4f} | F1: {f1_50:.4f}")
 
-    # 5. Fit Final Stage 2 v3 Pipeline on Entire Eligible Dataset
-    print("\n--- STEP 5: FITTING AND SERIALIZING FINAL STAGE 2 V3 PIPELINE ---")
-    final_pipeline = build_v3_lr_pipeline(seed=42)
-    X_full = df_engineered[STAGE2_V3_FEATURES]
-    final_pipeline.fit(X_full, y_full)
+    # 5. Fit or Preserve Final Stage 2 v3 Pipeline on Entire Eligible Dataset
+    model_v3_path = MODELS_DIR / NEW_MODEL_FILENAME
+    if args.preserve_model and model_v3_path.exists():
+        print("\n--- STEP 5: LOADING EXISTING SERIALIZED STAGE 2 V3 PIPELINE (--preserve-model) ---")
+        final_pipeline = joblib.load(model_v3_path)
+        model_v3_sha256 = compute_sha256(model_v3_path)
+        print(f"Preserved existing pipeline v3 at: {model_v3_path}")
+        print(f"Pipeline SHA-256: {model_v3_sha256}")
+    else:
+        print("\n--- STEP 5: FITTING AND SERIALIZING FINAL STAGE 2 V3 PIPELINE ---")
+        final_pipeline = build_v3_lr_pipeline(seed=42)
+        X_full = df_engineered[STAGE2_V3_FEATURES]
+        final_pipeline.fit(X_full, y_full)
 
     # Extract learned scaler and logistic regression parameters
     scaler: StandardScaler = final_pipeline.named_steps["preprocessor"].named_transformers_["scaler"]
@@ -375,12 +394,12 @@ def main() -> None:
     intercept_val = float(round(clf.intercept_[0], 6))
     print(f"  Intercept (beta_0): {intercept_val:+8.4f}")
 
-    # Serialize new model artifact v3
-    model_v3_path = MODELS_DIR / NEW_MODEL_FILENAME
-    joblib.dump(final_pipeline, model_v3_path)
-    model_v3_sha256 = compute_sha256(model_v3_path)
-    print(f"\nSerialized final pipeline v3 to: {model_v3_path}")
-    print(f"Pipeline SHA-256: {model_v3_sha256}")
+    if not (args.preserve_model and model_v3_path.exists()):
+        # Serialize new model artifact v3
+        joblib.dump(final_pipeline, model_v3_path)
+        model_v3_sha256 = compute_sha256(model_v3_path)
+        print(f"\nSerialized final pipeline v3 to: {model_v3_path}")
+        print(f"Pipeline SHA-256: {model_v3_sha256}")
 
     # 6. Verify Unpickling and Clean Inference on Key Personas
     print("\n--- STEP 6: VERIFYING CLEAN INFERENCE ON TEST PERSONAS ---")
@@ -505,6 +524,7 @@ def main() -> None:
                 },
             ],
             "decision_rule": "IF P(task_success=1) >= 0.60 THEN 'Suitable' ELSE 'Needs Review'",
+            "pr_auc_metric_method": "sklearn.metrics.average_precision_score",
         },
     }
 

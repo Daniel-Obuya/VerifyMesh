@@ -109,6 +109,15 @@ export const competencyService = {
   },
 
   /**
+   * Withdraw an existing task application (reopens IN_PROGRESS task if assigned)
+   * @param {number|string} applicationId
+   * @returns {Promise<Object>}
+   */
+  async withdrawApplication(applicationId) {
+    return api.post(`/competency/applications/${applicationId}/withdraw`, {});
+  },
+
+  /**
    * Fetch genuine chronological activity records for the agent
    * @returns {Promise<Object>}
    */
@@ -196,12 +205,92 @@ export const competencyService = {
   },
 
   /**
-   * Submit a new certification for verification
-   * @param {Object} data - { certification_id, certification_name, issuing_organization, certificate_number, credential_url, issue_date, expiry_date }
+   * Submit a new certification for verification (supports JSON or FormData with file + progress callback)
+   * @param {Object|FormData} data
+   * @param {Function} [onProgress]
    * @returns {Promise<Object>}
    */
-  async addCertification(data) {
+  async addCertification(data, onProgress) {
+    if (typeof FormData !== 'undefined' && data instanceof FormData) {
+      return api.uploadWithProgress('POST', '/competency/certifications', data, onProgress);
+    }
     return api.post('/competency/certifications', data);
+  },
+
+  /**
+   * Resubmit or update a pending/rejected certification
+   * @param {number|string} certId
+   * @param {Object|FormData} data
+   * @param {Function} [onProgress]
+   * @returns {Promise<Object>}
+   */
+  async resubmitCertification(certId, data, onProgress) {
+    if (typeof FormData !== 'undefined' && data instanceof FormData) {
+      return api.uploadWithProgress('PUT', `/competency/certifications/${certId}`, data, onProgress);
+    }
+    return api.put(`/competency/certifications/${certId}`, data);
+  },
+
+  /**
+   * Fetch authenticated agent's own certificate document blob
+   * @param {number|string} certId
+   */
+  async fetchOwnCertificateDocument(certId) {
+    return api.fetchDocumentBlob(`/competency/certifications/${certId}/document`);
+  },
+
+  /**
+   * Fetch central active skills catalogue, categories, and upload limits
+   */
+  async getSkillsCatalogue(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.category_id) qs.set('category_id', params.category_id);
+    if (params.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api.get(`/competency/skills-catalogue${suffix}`);
+  },
+
+  /**
+   * Fetch authenticated agent's declared skills and category specialisations
+   */
+  async getProfileSkills() {
+    return api.get('/competency/profile/skills');
+  },
+
+  /**
+   * Add a skill from the central catalogue to agent's profile
+   */
+  async addProfileSkill(data) {
+    return api.post('/competency/profile/skills', data);
+  },
+
+  /**
+   * Remove a skill from agent's profile
+   */
+  async removeProfileSkill(skillId) {
+    return api.delete(`/competency/profile/skills/${skillId}`);
+  },
+
+  /**
+   * Update agent's category specialisations
+   */
+  async updateProfileCategories(categoryIds) {
+    return api.put('/competency/profile/categories', { category_ids: categoryIds });
+  },
+
+  /**
+   * Fetch agent's assessment retake requests
+   */
+  async getRetakeRequests(topicId = null) {
+    const suffix = topicId ? `?topic_id=${topicId}` : '';
+    return api.get(`/competency/retake-requests${suffix}`);
+  },
+
+  /**
+   * Submit an in-app retake request for a locked assessment topic
+   */
+  async requestTopicRetake(topicId, reason) {
+    return api.post(`/competency/topics/${topicId}/retake-request`, { reason });
   },
 
   /**

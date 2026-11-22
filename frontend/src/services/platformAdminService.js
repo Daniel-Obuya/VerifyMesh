@@ -73,5 +73,42 @@ export const platformAdminService = {
    */
   async getAssessments() {
     return api.get('/admin/assessments');
-  }
+  },
+
+  /**
+   * Fetch platform-wide sessions with search, role/status filters, and pagination
+   */
+  async getSessions(params = {}) {
+    return api.get(`/platform-admin/sessions${buildQuery(params)}`);
+  },
+
+  /**
+   * Revoke an individual user session (Platform Admin only)
+   */
+  async revokeSession(sessionId, reason = 'PLATFORM_ADMIN_REVOKED') {
+    return api.post(`/platform-admin/sessions/${sessionId}/revoke`, { reason });
+  },
+
+  /**
+   * Revoke all active sessions belonging to a specific user account (Platform Admin only)
+   */
+  async revokeUserSessions(userId) {
+    return api.post(`/platform-admin/users/${userId}/sessions/revoke-all`, {});
+  },
+
+  getCredentialGovernance: async (days = 30) => {
+    return api.get(`/platform-admin/credentials/governance?days=${encodeURIComponent(days)}`);
+  },
+
+  getSkillsGovernance: async () => {
+    return api.get('/platform-admin/skills');
+  },
+
+  createSkill: async (data) => {
+    return api.post('/platform-admin/skills', data);
+  },
+
+  updateSkill: async (skillId, data) => {
+    return api.put(`/platform-admin/skills/${skillId}`, data);
+  },
 };

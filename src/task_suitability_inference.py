@@ -35,7 +35,7 @@ logger = logging.getLogger("verifymesh.task_suitability")
 class TaskSuitabilityInference:
     """
     Stage 2 Task-Specific Suitability Prediction Engine:
-    Executes the approved Phase 3 L2-regularised Logistic Regression pipeline
+    Executes the approved Phase 5 (v3.0.0) L2-regularised Logistic Regression pipeline
     (ColumnTransformer(StandardScaler) + LogisticRegression(C=0.5, penalty='l2'), 5 features)
     trained on Scenario B (N = 4,675 Stage 1-eligible applicant-task pairs).
 
@@ -45,9 +45,9 @@ class TaskSuitabilityInference:
     2. Stage 1 Gatekeeper Authority: Stage 2 only scores candidates who have already
        passed all deterministic Stage 1 requirements (certification, experience, assessment).
     3. Advisory Ranking Only: Stage 2 never auto-assigns tasks or overrides Stage 1;
-       the human Administrator retains final task allocation authority.
-    4. Exact 5-Feature Schema: Uses ['weighted_skill_margin', 'min_skill_margin',
-       'weakest_link_deficit', 'exp_surplus_tanh', 'difficulty_tier'].
+       the Workforce Officer retains final task allocation authority.
+    4. Exact 5-Feature Schema (v3): Uses ['weighted_skill_margin', 'min_skill_margin',
+       'deficit_competencies_ratio', 'exp_surplus_tanh', 'difficulty_tier'].
     5. Safe Failure Handling: Rejects missing, non-numeric, NaN, or Inf inputs and
        never fabricates probabilities when inputs or artifacts are invalid.
     6. Synthetic-Data Disclosure: Explicitly discloses synthetic training provenance

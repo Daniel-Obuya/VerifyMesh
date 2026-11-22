@@ -7,7 +7,7 @@ import { ForgotPasswordModal } from './ForgotPasswordModal';
 
 export const AuthCard = () => {
   const navigate = useNavigate();
-  const { login, loginWithGoogle } = useAuth();
+  const { login, loginWithGoogle, sessionNotice, clearSessionNotice } = useAuth();
 
   const [identifier, setIdentifier] = useState('alex.morgan@university.edu');
   const [password, setPassword] = useState('password123');
@@ -109,6 +109,24 @@ export const AuthCard = () => {
             Sign in to your VerifyMesh account
           </p>
         </div>
+
+        {/* Session Expiration / Revocation Notice Banner */}
+        {sessionNotice && !authError && (
+          <div
+            className="mb-5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs sm:text-sm text-amber-300 flex items-center justify-between"
+            role="status"
+          >
+            <span>{sessionNotice}</span>
+            <button
+              type="button"
+              className="text-amber-400 hover:text-white p-1 text-sm font-bold cursor-pointer"
+              aria-label="Close"
+              onClick={clearSessionNotice}
+            >
+              &times;
+            </button>
+          </div>
+        )}
 
         {/* Auth Error Banner */}
         {authError && (
