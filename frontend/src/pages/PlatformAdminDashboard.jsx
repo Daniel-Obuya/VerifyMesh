@@ -30,6 +30,7 @@ import {
   FileText,
   Bell,
   ArrowRight,
+  BarChart3,
   X
 } from 'lucide-react';
 
@@ -70,10 +71,9 @@ export const PlatformAdminDashboard = () => {
 
   const [systemHealth, setSystemHealth] = useState(null);
   const [mlGovernance, setMlGovernance] = useState(null);
+  const [mlBenchmarkView, setMlBenchmarkView] = useState('ranking'); // 'ranking' | 'classification' | 'calibration'
+  const [mlCmThreshold, setMlCmThreshold] = useState('tau060'); // 'tau060' | 'tau050'
   const [credentialGov, setCredentialGov] = useState(null);
-  const [skillsGov, setSkillsGov] = useState(null);
-  const [newSkillForm, setNewSkillForm] = useState({ skill_name: '', category_id: '', description: '' });
-  const [isCreatingSkill, setIsCreatingSkill] = useState(false);
 
   // Platform-Wide Session Management state
   const [sessionsList, setSessionsList] = useState([]);
@@ -104,7 +104,6 @@ export const PlatformAdminDashboard = () => {
         { id: 'sessions', label: 'Active Sessions', icon: Lock },
         { id: 'assessments', label: 'Assessments Audit', icon: CheckCircle2 },
         { id: 'credentials', label: 'Credential Governance', icon: UserCheck },
-        { id: 'skills', label: 'Skills Catalogue', icon: Sliders },
       ]
     },
     {
@@ -366,53 +365,6 @@ export const PlatformAdminDashboard = () => {
     }
   };
 
-  const loadSkillsGovernance = async () => {
-    try {
-      const res = await platformAdminService.getSkillsGovernance();
-      if (res?.success && res?.data) {
-        setSkillsGov(res.data);
-        if (!newSkillForm.category_id && res.data.categories?.length > 0) {
-          setNewSkillForm((prev) => ({ ...prev, category_id: String(res.data.categories[0].category_id) }));
-        }
-      }
-    } catch (err) {
-      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to load skills catalogue' });
-    }
-  };
-
-  const handleCreateSkill = async (e) => {
-    e.preventDefault();
-    if (!newSkillForm.skill_name.trim() || !newSkillForm.category_id) return;
-    setIsCreatingSkill(true);
-    try {
-      await platformAdminService.createSkill({
-        skill_name: newSkillForm.skill_name.trim(),
-        category_id: parseInt(newSkillForm.category_id, 10),
-        description: newSkillForm.description.trim() || null
-      });
-      setNewSkillForm((prev) => ({ ...prev, skill_name: '', description: '' }));
-      setFeedback({ type: 'success', message: 'Skill added to central catalogue.' });
-      await loadSkillsGovernance();
-    } catch (err) {
-      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to create skill' });
-    } finally {
-      setIsCreatingSkill(false);
-    }
-  };
-
-  const handleToggleSkillActive = async (skill) => {
-    setActionLoading(`skill-${skill.skill_id}`);
-    try {
-      await platformAdminService.updateSkill(skill.skill_id, { is_active: !skill.is_active });
-      setFeedback({ type: 'success', message: `Skill "${skill.skill_name}" ${skill.is_active ? 'deactivated' : 'activated'}.` });
-      await loadSkillsGovernance();
-    } catch (err) {
-      setFeedback({ type: 'error', message: err?.data?.error || err?.message || 'Failed to update skill' });
-    } finally {
-      setActionLoading(null);
-    }
-  };
-
   const refreshCurrentTab = async () => {
     setIsLoading(true);
     setFeedback(null);
@@ -425,7 +377,6 @@ export const PlatformAdminDashboard = () => {
       else if (activeTab === 'health') await loadHealth();
       else if (activeTab === 'ml') await loadMlGovernance();
       else if (activeTab === 'credentials') await loadCredentialGovernance(timeframeDays);
-      else if (activeTab === 'skills') await loadSkillsGovernance();
     } finally {
       setIsLoading(false);
     }
@@ -511,13 +462,14 @@ export const PlatformAdminDashboard = () => {
   const flaggedAuditInWindow = activityByDay.reduce((sum, d) => sum + Number(d.flagged_events || 0), 0);
 
   // SVG polyline helper for real trend data
-  const buildSparkline = (values, width = 520, height = 140, pad = 12) => {
+  const buildSparkline = (values, width = 520, height = 140, pad = 12, options = {}) => {
+    const { zeroBased = false } = options;
     if (!values || values.length === 0) {
       return { line: `0,${height - pad} ${width},${height - pad}`, area: `0,${height - pad} ${width},${height - pad} ${width},${height} 0,${height}` };
     }
     const pts = values.length === 1 ? [values[0], values[0]] : values;
-    const min = Math.min(...pts);
-    const max = Math.max(...pts);
+    const min = zeroBased ? 0 : Math.min(...pts);
+    const max = zeroBased ? Math.max(...pts, 1) : Math.max(...pts);
     const range = max - min || 1;
     const stepX = (width - pad * 2) / (pts.length - 1);
     const coords = pts.map((v, i) => {
@@ -530,8 +482,9 @@ export const PlatformAdminDashboard = () => {
     return { line, area };
   };
 
-  const regChart = buildSparkline(regTrend.map((r) => Number(r.cumulative_users || 0)), 600, 170, 14);
-  const mlChart = buildSparkline(mlTrend.map((m) => Number(m.count || 0)), 340, 120, 10);
+  const regValues = regTrend.map((r) => Number(r.cumulative_users || 0));
+  const regChart = buildSparkline(regValues, 600, 170, 14, { zeroBased: true });
+  const mlChart = buildSparkline(mlTrend.map((m) => Number(m.count || 0)), 340, 120, 10, { zeroBased: true });
   const latencyChart = buildSparkline(
     activityByDay.length > 0 ? activityByDay.map((d) => Number(d.total_events || 0)) : [0, 0],
     340,
@@ -955,10 +908,17 @@ export const PlatformAdminDashboard = () => {
                         {regTrend.reduce((s, r) => s + Number(r.new_users || 0), 0)} registered in selected period
                       </p>
                     </div>
-                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center ${
-                      isDark ? 'bg-emerald-950/70 text-emerald-400 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-600 border border-emerald-200'
-                    }`}>
-                      <Users className="w-4 h-4" />
+                    <div className="flex items-center gap-2.5">
+                      {regValues.length > 0 && (
+                        <span className={`text-[10px] font-mono px-2 py-0.5 rounded-md ${innerCardCls} ${mutedText}`}>
+                          Peak: {Math.max(...regValues)}
+                        </span>
+                      )}
+                      <div className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                        isDark ? 'bg-emerald-950/70 text-emerald-400 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-600 border border-emerald-200'
+                      }`}>
+                        <Users className="w-4 h-4" />
+                      </div>
                     </div>
                   </div>
 
@@ -992,6 +952,18 @@ export const PlatformAdminDashboard = () => {
                       />
                     </svg>
                   </div>
+                  {regTrend.length > 0 && (
+                    <div className={`mt-2 flex items-center justify-between text-[10px] font-mono ${mutedText}`}>
+                      <span>
+                        {new Date(`${regTrend[0].date}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                        {regTrend[0]?.cumulative_users != null ? ` (${regTrend[0].cumulative_users})` : ''}
+                      </span>
+                      <span>
+                        {new Date(`${regTrend[regTrend.length - 1].date}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                        {regTrend[regTrend.length - 1]?.cumulative_users != null ? ` (${regTrend[regTrend.length - 1].cumulative_users})` : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Active Accounts Gauge */}
@@ -2332,7 +2304,37 @@ export const PlatformAdminDashboard = () => {
           {/* ========================================================= */}
           {/* TAB 7: ML MODEL TECHNICAL GOVERNANCE (MODEL V3)           */}
           {/* ========================================================= */}
-          {activeTab === 'ml' && (
+          {activeTab === 'ml' && (() => {
+            const meta = mlGovernance?.model_metadata || {};
+            const trainEval = mlGovernance?.training_and_evaluation || {};
+            const prod = mlGovernance?.production_usage || {};
+            const tierDist = prod.stage2_tier_distribution || { strong: 0, moderate: 0, caution: 0 };
+            const s2Total = Number(prod.stage2_inference_count ?? 0);
+            const tierSum = Math.max(1, (tierDist.strong || 0) + (tierDist.moderate || 0) + (tierDist.caution || 0));
+
+            const cmTau60 = trainEval.confusion_matrix_oof_tau060 || null;
+            const cmTau50 = trainEval.confusion_matrix_oof_tau050 || null;
+            const activeCm = mlCmThreshold === 'tau050' && cmTau50 ? cmTau50 : cmTau60;
+
+            const benchmarks = Array.isArray(trainEval.model_benchmarks) ? trainEval.model_benchmarks : [];
+            const deployedBenchmark = benchmarks.find(b => b.is_deployed || b.model === 'Corrected_LR_v3_Hardened');
+
+            const featuresSorted = [...(Array.isArray(meta.features) ? meta.features : [])].sort(
+              (a, b) => Math.abs(Number(b.standardized_coefficient ?? 0)) - Math.abs(Number(a.standardized_coefficient ?? 0))
+            );
+            const maxAbsCoef = Math.max(
+              0.4,
+              ...featuresSorted.map(f => Math.abs(Number(f.standardized_coefficient ?? 0)))
+            );
+
+            const recentInferences = Array.isArray(prod.recent_stage2_inferences) ? prod.recent_stage2_inferences : [];
+
+            const fpReductionPct =
+              cmTau50?.fp && cmTau60?.fp != null && cmTau50.fp > 0
+                ? (((cmTau50.fp - cmTau60.fp) / cmTau50.fp) * 100).toFixed(1)
+                : null;
+
+            return (
             <div className="space-y-6">
               {/* Deployment & Availability Header */}
               <div className={`rounded-2xl p-6 relative overflow-hidden ${cardCls}`}>
@@ -2340,28 +2342,28 @@ export const PlatformAdminDashboard = () => {
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className={`text-base font-bold font-sora ${headingText}`}>
-                        {mlGovernance?.model_metadata?.model_name || 'Loading model metadata...'}
+                        {meta.model_name || 'Loading model metadata...'}
                       </h2>
                       <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
-                        mlGovernance?.model_metadata?.model_loaded
+                        meta.model_loaded
                           ? isDark ? 'bg-emerald-950 text-emerald-300 border-emerald-500/40' : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                           : isDark ? 'bg-rose-950 text-rose-300 border-rose-500/40' : 'bg-rose-50 text-rose-700 border-rose-200'
                       }`}>
-                        {mlGovernance?.model_metadata?.model_loaded ? 'Loaded in Memory' : 'Not Loaded'}
+                        {meta.model_loaded ? 'Loaded in Memory' : 'Not Loaded'}
                       </span>
                       <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
-                        mlGovernance?.model_metadata?.available_for_predictions
+                        meta.available_for_predictions
                           ? isDark ? 'bg-indigo-950 text-indigo-300 border-indigo-500/40' : 'bg-indigo-50 text-indigo-700 border-indigo-200'
                           : isDark ? 'bg-amber-950 text-amber-300 border-amber-500/40' : 'bg-amber-50 text-amber-700 border-amber-200'
                       }`}>
-                        {mlGovernance?.model_metadata?.available_for_predictions ? 'Available for Predictions' : 'Predictions Unavailable'}
+                        {meta.available_for_predictions ? 'Available for Predictions' : 'Predictions Unavailable'}
                       </span>
                     </div>
                     <p className={`text-xs mt-1.5 ${mutedText}`}>
-                      Algorithm: <span className={headingText}>{mlGovernance?.model_metadata?.algorithm || '—'}</span>
+                      Algorithm: <span className={headingText}>{meta.algorithm || '—'}</span>
                     </p>
                     <p className={`text-[11px] mt-0.5 ${mutedText}`}>
-                      Trained UTC: <span className={headingText}>{mlGovernance?.model_metadata?.created_at_utc ? new Date(mlGovernance.model_metadata.created_at_utc).toLocaleString() : 'Not recorded'}</span>
+                      Trained UTC: <span className={headingText}>{meta.created_at_utc ? new Date(meta.created_at_utc).toLocaleString() : 'Not recorded'}</span>
                     </p>
                   </div>
 
@@ -2369,9 +2371,22 @@ export const PlatformAdminDashboard = () => {
                     <div className="text-right">
                       <span className={`text-[10px] uppercase tracking-wider block font-semibold ${mutedText}`}>Decision Threshold</span>
                       <span className="text-lg font-bold font-sora text-indigo-400">
-                        {mlGovernance?.model_metadata?.decision_threshold != null ? mlGovernance.model_metadata.decision_threshold : '—'}
+                        &tau; = {meta.decision_threshold != null ? meta.decision_threshold : '—'}
                       </span>
                     </div>
+                    <button
+                      type="button"
+                      onClick={loadMlGovernance}
+                      className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                        isDark
+                          ? 'bg-[#12192e] text-indigo-300 hover:text-white border border-[#2b3a67]'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                      title="Refresh live Stage 2 inference telemetry"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Refresh</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2379,13 +2394,13 @@ export const PlatformAdminDashboard = () => {
                   <div>
                     <span className={`text-[11px] block ${mutedText}`}>Artifact Location (Relative):</span>
                     <span className={`font-mono text-[11px] ${headingText}`}>
-                      {mlGovernance?.model_metadata?.artifact_location || '—'}
+                      {meta.artifact_location || '—'}
                     </span>
                   </div>
                   <div className="md:col-span-2">
                     <span className={`text-[11px] block ${mutedText}`}>Artifact SHA-256 Digest:</span>
-                    <span className={`font-mono text-[11px] truncate block ${headingText}`} title={mlGovernance?.model_metadata?.model_sha256}>
-                      {mlGovernance?.model_metadata?.model_sha256 || '—'}
+                    <span className={`font-mono text-[11px] truncate block ${headingText}`} title={meta.model_sha256}>
+                      {meta.model_sha256 || '—'}
                     </span>
                   </div>
                 </div>
@@ -2394,64 +2409,134 @@ export const PlatformAdminDashboard = () => {
               {/* Production Usage vs Offline Evaluation */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Live Production Prediction Activity */}
-                <div className={`rounded-2xl p-5 ${cardCls}`}>
-                  <h3 className={`text-sm font-bold font-sora mb-1 ${headingText}`}>
-                    Production Prediction Activity
-                  </h3>
-                  <p className={`text-[11px] mb-4 ${mutedText}`}>
-                    Live records persisted in MySQL (<code className="font-mono">ml_predictions</code> &amp; <code className="font-mono">eligibility_evaluations</code>).
-                  </p>
-                  <div className="space-y-2.5 text-xs">
-                    <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
-                      <span className={mutedText}>Total ML Predictions</span>
-                      <strong className={`font-mono text-sm ${headingText}`}>
-                        {mlGovernance?.production_usage?.total_ml_predictions ?? '—'}
-                      </strong>
-                    </div>
-                    <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
-                      <span className={mutedText}>Eligibility Evaluations</span>
-                      <strong className={`font-mono text-sm ${headingText}`}>
-                        {mlGovernance?.production_usage?.total_eligibility_evaluations ?? '—'}
-                      </strong>
-                    </div>
-                    <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
-                      <span className={mutedText}>Eligible / Ineligible</span>
-                      <strong className={`font-mono ${headingText}`}>
-                        <span className="text-emerald-400">{mlGovernance?.production_usage?.eligible_decisions ?? 0}</span>
-                        {' / '}
-                        <span className="text-rose-400">{mlGovernance?.production_usage?.ineligible_decisions ?? 0}</span>
-                      </strong>
-                    </div>
-                    <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
-                      <span className={mutedText}>Last Recorded Prediction</span>
-                      <span className={`text-[11px] ${headingText}`}>
-                        {mlGovernance?.production_usage?.last_prediction_at
-                          ? new Date(mlGovernance.production_usage.last_prediction_at).toLocaleString()
-                          : 'Not recorded'}
-                      </span>
+                <div className={`rounded-2xl p-5 flex flex-col justify-between ${cardCls}`}>
+                  <div>
+                    <h3 className={`text-sm font-bold font-sora mb-1 ${headingText}`}>
+                      Live Production Telemetry
+                    </h3>
+                    <p className={`text-[11px] mb-4 ${mutedText}`}>
+                      Persisted in MySQL (<code className="font-mono">stage2_inference_logs</code> &amp; <code className="font-mono">eligibility_evaluations</code>).
+                    </p>
+                    <div className="space-y-2.5 text-xs">
+                      <div className={`p-3 rounded-xl flex items-center justify-between gap-2 ${innerCardCls}`}>
+                        <span className={mutedText}>Stage 2 LR v3 Inferences</span>
+                        <div className="flex items-center gap-2">
+                          {prod.stage2_avg_suitability_percent != null && (
+                            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                              isDark ? 'bg-indigo-950/70 text-indigo-300 border border-indigo-500/30' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                            }`}>
+                              Avg {prod.stage2_avg_suitability_percent}%
+                            </span>
+                          )}
+                          <strong className={`font-mono text-sm ${headingText}`}>
+                            {s2Total}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {/* Stage 2 Tier Distribution Stacked Bar */}
+                      <div className={`p-3 rounded-xl space-y-2 ${innerCardCls}`}>
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className={mutedText}>Advisory Tier Distribution</span>
+                          <span className={`font-mono ${mutedText}`}>{s2Total} scored</span>
+                        </div>
+                        {s2Total > 0 ? (
+                          <>
+                            <div className={`w-full h-2 rounded-full overflow-hidden flex ${isDark ? 'bg-[#151f38]' : 'bg-slate-200'}`}>
+                              {tierDist.strong > 0 && (
+                                <div
+                                  className="bg-emerald-500 h-full"
+                                  style={{ width: `${(tierDist.strong / tierSum) * 100}%` }}
+                                  title={`Strong Fit: ${tierDist.strong}`}
+                                />
+                              )}
+                              {tierDist.moderate > 0 && (
+                                <div
+                                  className="bg-blue-500 h-full"
+                                  style={{ width: `${(tierDist.moderate / tierSum) * 100}%` }}
+                                  title={`Moderate Fit: ${tierDist.moderate}`}
+                                />
+                              )}
+                              {tierDist.caution > 0 && (
+                                <div
+                                  className="bg-amber-500 h-full"
+                                  style={{ width: `${(tierDist.caution / tierSum) * 100}%` }}
+                                  title={`Needs Review: ${tierDist.caution}`}
+                                />
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between text-[10px] flex-wrap gap-1.5">
+                              <span className="text-emerald-400 font-semibold">Strong: {tierDist.strong}</span>
+                              <span className="text-blue-400 font-semibold">Moderate: {tierDist.moderate}</span>
+                              <span className="text-amber-400 font-semibold">Review: {tierDist.caution}</span>
+                            </div>
+                          </>
+                        ) : (
+                          <p className={`text-[10px] italic ${mutedText}`}>
+                            Open Applicants in Workforce Officer portal to record live Stage 2 scores.
+                          </p>
+                        )}
+                      </div>
+
+                      <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
+                        <span className={mutedText}>Stage 1 Evaluations (Pass / Fail)</span>
+                        <strong className={`font-mono ${headingText}`}>
+                          {prod.total_eligibility_evaluations ?? 0}
+                          <span className="ml-1.5 text-[11px] font-normal">
+                            (<span className="text-emerald-400">{prod.eligible_decisions ?? 0}</span>
+                            {' / '}
+                            <span className="text-rose-400">{prod.ineligible_decisions ?? 0}</span>)
+                          </span>
+                        </strong>
+                      </div>
+
+                      <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
+                        <span className={mutedText}>Officer Assignment Overrides</span>
+                        <strong className={`font-mono ${headingText}`}>
+                          <span className={Number(prod.stage2_override_assignments || 0) > 0 ? 'text-amber-400' : headingText}>
+                            {prod.stage2_override_assignments ?? 0}
+                          </span>
+                          <span className={`text-[11px] font-normal ml-1 ${mutedText}`}>
+                            / {prod.stage2_assignments_total ?? 0} assigned
+                          </span>
+                        </strong>
+                      </div>
+
+                      <div className={`p-3 rounded-xl flex items-center justify-between ${innerCardCls}`}>
+                        <span className={mutedText}>Last Recorded Inference</span>
+                        <span className={`text-[11px] ${headingText}`}>
+                          {(prod.last_stage2_inference_at || prod.last_prediction_at)
+                            ? new Date(prod.last_stage2_inference_at || prod.last_prediction_at).toLocaleString()
+                            : 'Not recorded'}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </div>
 
                 {/* Offline Grouped-CV Evaluation Metrics */}
                 <div className={`lg:col-span-2 rounded-2xl p-5 ${cardCls}`}>
-                  <h3 className={`text-sm font-bold font-sora mb-1 ${headingText}`}>
-                    Offline Cross-Validation Evaluation (&tau; = 0.60)
-                  </h3>
-                  <p className={`text-[11px] mb-4 ${mutedText}`}>
-                    From <code className="font-mono">verifymesh_stage2_metadata_v3.json</code> ({mlGovernance?.training_and_evaluation?.training_scenario || 'Scenario B'}).
-                    {' '}Training dataset: <strong className={headingText}>{mlGovernance?.training_and_evaluation?.eligible_training_records?.toLocaleString() ?? '—'}</strong> eligible records
-                    from <strong className={headingText}>{mlGovernance?.training_and_evaluation?.total_applicant_task_pairs?.toLocaleString() ?? '—'}</strong> pairs.
-                  </p>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+                    <div>
+                      <h3 className={`text-sm font-bold font-sora ${headingText}`}>
+                        Offline Cross-Validation Evaluation (&tau; = 0.60)
+                      </h3>
+                      <p className={`text-[11px] mt-0.5 ${mutedText}`}>
+                        From <code className="font-mono">verifymesh_stage2_metadata_v3.json</code> ({trainEval.training_scenario || 'Scenario B'}).
+                        {' '}Training dataset: <strong className={headingText}>{trainEval.eligible_training_records?.toLocaleString() ?? '—'}</strong> eligible records
+                        from <strong className={headingText}>{trainEval.total_applicant_task_pairs?.toLocaleString() ?? '—'}</strong> pairs.
+                      </p>
+                    </div>
+                  </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 text-center">
                     {[
-                      { label: 'Accuracy', val: mlGovernance?.training_and_evaluation?.test_metrics?.accuracy, cls: headingText },
-                      { label: 'Precision', val: mlGovernance?.training_and_evaluation?.test_metrics?.precision, cls: headingText },
-                      { label: 'Recall', val: mlGovernance?.training_and_evaluation?.test_metrics?.recall, cls: 'text-emerald-400' },
-                      { label: 'Macro F1', val: mlGovernance?.training_and_evaluation?.test_metrics?.macro_f1, cls: headingText },
-                      { label: 'ROC-AUC', val: mlGovernance?.training_and_evaluation?.test_metrics?.roc_auc, cls: 'text-indigo-400' },
-                      { label: 'PR-AUC', val: mlGovernance?.training_and_evaluation?.test_metrics?.pr_auc, cls: 'text-cyan-400' },
+                      { label: 'Accuracy', val: trainEval.test_metrics?.accuracy, cls: headingText },
+                      { label: 'Precision', val: trainEval.test_metrics?.precision, cls: headingText },
+                      { label: 'Recall', val: trainEval.test_metrics?.recall, cls: 'text-emerald-400' },
+                      { label: 'Macro F1', val: trainEval.test_metrics?.macro_f1, cls: headingText },
+                      { label: 'ROC-AUC', val: trainEval.test_metrics?.roc_auc, cls: 'text-indigo-400' },
+                      { label: 'PR-AUC', val: trainEval.test_metrics?.pr_auc, cls: 'text-cyan-400' },
                     ].map((m) => (
                       <div key={m.label} className={`p-3 rounded-xl ${innerCardCls}`}>
                         <span className={`text-[10px] uppercase font-semibold ${mutedText}`}>{m.label}</span>
@@ -2462,28 +2547,85 @@ export const PlatformAdminDashboard = () => {
                     ))}
                   </div>
 
-                  {/* OOF Confusion Matrix */}
-                  {mlGovernance?.training_and_evaluation?.confusion_matrix_oof_tau060 && (
-                    <div className="mt-4 pt-4 border-t border-[#1b2542]/40">
-                      <span className={`text-[11px] font-semibold uppercase tracking-wider block mb-2 ${mutedText}`}>
-                        Out-of-Fold Confusion Matrix (&tau; = 0.60)
+                  {/* Calibration & Threshold Governance Pills */}
+                  <div className="flex flex-wrap items-center gap-2 mt-3 text-[11px]">
+                    <span className={`px-2.5 py-1 rounded-lg font-mono ${innerCardCls} ${headingText}`}>
+                      Brier Score: <strong>{trainEval.test_metrics?.brier_score != null ? Number(trainEval.test_metrics.brier_score).toFixed(4) : '—'}</strong>
+                    </span>
+                    <span className={`px-2.5 py-1 rounded-lg font-mono ${innerCardCls} ${headingText}`}>
+                      10-Bin ECE: <strong>{trainEval.test_metrics?.ece_10bin != null ? Number(trainEval.test_metrics.ece_10bin).toFixed(4) : '—'}</strong>
+                    </span>
+                    {deployedBenchmark?.balanced_accuracy_tau60_mean != null && (
+                      <span className={`px-2.5 py-1 rounded-lg font-mono ${innerCardCls} ${headingText}`}>
+                        Balanced Acc (&tau;=0.60): <strong>{(Number(deployedBenchmark.balanced_accuracy_tau60_mean) * 100).toFixed(1)}%</strong>
                       </span>
+                    )}
+                    {meta.collinearity_improvements?.min_skill_margin_vif_reduction && (
+                      <span className={`px-2.5 py-1 rounded-lg font-semibold ${
+                        isDark ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      }`}>
+                        VIF Hardening: {meta.collinearity_improvements.min_skill_margin_vif_reduction}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Interactive OOF Confusion Matrix */}
+                  {activeCm && (
+                    <div className={`mt-4 pt-4 border-t ${isDark ? 'border-[#1b2542]/60' : 'border-slate-200'}`}>
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2.5">
+                        <div>
+                          <span className={`text-[11px] font-semibold uppercase tracking-wider block ${mutedText}`}>
+                            Out-of-Fold Confusion Matrix ({mlCmThreshold === 'tau050' ? 'τ = 0.50 Natural' : 'τ = 0.60 Deployed'})
+                          </span>
+                          {fpReductionPct && (
+                            <span className={`text-[10px] ${mutedText}`}>
+                              Precision-constrained tuning (&tau;=0.60) cuts False Positives from {cmTau50.fp.toLocaleString()} to {cmTau60.fp.toLocaleString()} (-{fpReductionPct}%).
+                            </span>
+                          )}
+                        </div>
+                        {cmTau50 && cmTau60 && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setMlCmThreshold('tau060')}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border transition-all cursor-pointer ${
+                                mlCmThreshold === 'tau060'
+                                  ? 'bg-indigo-600 text-white border-indigo-500'
+                                  : `${innerCardCls} ${mutedText}`
+                              }`}
+                            >
+                              &tau; = 0.60 (Deployed)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMlCmThreshold('tau050')}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border transition-all cursor-pointer ${
+                                mlCmThreshold === 'tau050'
+                                  ? 'bg-indigo-600 text-white border-indigo-500'
+                                  : `${innerCardCls} ${mutedText}`
+                              }`}
+                            >
+                              &tau; = 0.50 (Natural)
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-center">
                         <div className={`p-2.5 rounded-xl ${innerCardCls}`}>
                           <span className={`text-[10px] block ${mutedText}`}>True Positive (TP)</span>
-                          <strong className="font-mono text-emerald-400">{mlGovernance.training_and_evaluation.confusion_matrix_oof_tau060.tp}</strong>
+                          <strong className="font-mono text-emerald-400">{activeCm.tp?.toLocaleString()}</strong>
                         </div>
                         <div className={`p-2.5 rounded-xl ${innerCardCls}`}>
                           <span className={`text-[10px] block ${mutedText}`}>True Negative (TN)</span>
-                          <strong className={`font-mono ${headingText}`}>{mlGovernance.training_and_evaluation.confusion_matrix_oof_tau060.tn}</strong>
+                          <strong className={`font-mono ${headingText}`}>{activeCm.tn?.toLocaleString()}</strong>
                         </div>
                         <div className={`p-2.5 rounded-xl ${innerCardCls}`}>
                           <span className={`text-[10px] block ${mutedText}`}>False Positive (FP)</span>
-                          <strong className="font-mono text-amber-400">{mlGovernance.training_and_evaluation.confusion_matrix_oof_tau060.fp}</strong>
+                          <strong className="font-mono text-amber-400">{activeCm.fp?.toLocaleString()}</strong>
                         </div>
                         <div className={`p-2.5 rounded-xl ${innerCardCls}`}>
                           <span className={`text-[10px] block ${mutedText}`}>False Negative (FN)</span>
-                          <strong className="font-mono text-rose-400">{mlGovernance.training_and_evaluation.confusion_matrix_oof_tau060.fn}</strong>
+                          <strong className="font-mono text-rose-400">{activeCm.fn?.toLocaleString()}</strong>
                         </div>
                       </div>
                     </div>
@@ -2491,46 +2633,386 @@ export const PlatformAdminDashboard = () => {
                 </div>
               </div>
 
-              {/* 5-Feature Engineering Schema */}
+              {/* Diverging Standardized Coefficients & 5-Feature Engineering Schema */}
               <div className={`rounded-2xl p-5 ${cardCls}`}>
-                <h3 className={`text-sm font-bold font-sora mb-2 flex items-center gap-2 ${headingText}`}>
-                  <Sliders className="w-4 h-4 text-indigo-400" />
-                  <span>Engineered 5-Feature Input Schema (Non-Redundant)</span>
-                </h3>
-                <p className={`text-xs mb-4 ${mutedText}`}>
-                  Engineered features computed at candidate inference time with standardized Logistic Regression coefficients from model metadata.
-                </p>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+                  <div>
+                    <h3 className={`text-sm font-bold font-sora flex items-center gap-2 ${headingText}`}>
+                      <Sliders className="w-4 h-4 text-indigo-400" />
+                      <span>Standardized LR v3 Coefficients &amp; 5-Feature Schema</span>
+                    </h3>
+                    <p className={`text-xs mt-0.5 ${mutedText}`}>
+                      Signed standardized Logistic Regression weights ranked by absolute magnitude (StandardScaler + L2 C=0.5).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {meta.intercept != null && (
+                      <span className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-semibold ${innerCardCls} ${headingText}`}>
+                        Intercept (&beta;&#8320;): {Number(meta.intercept) >= 0 ? `+${Number(meta.intercept).toFixed(4)}` : Number(meta.intercept).toFixed(4)}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-rose-500" /> Negative Fit Driver
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" /> Positive Fit Driver
+                    </span>
+                  </div>
+                </div>
 
-                <div className="space-y-2 text-xs">
-                  {mlGovernance?.model_metadata?.features?.map((f) => (
-                    <div key={f.name} className={`p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${innerCardCls}`}>
-                      <div>
-                        <span className="font-mono font-bold text-indigo-400 text-xs">{f.name}</span>
-                        <p className={`text-[11px] mt-0.5 ${mutedText}`}>{f.description}</p>
+                <div className="space-y-3">
+                  {featuresSorted.map((f) => {
+                    const coef = Number(f.standardized_coefficient ?? 0);
+                    const isPositive = coef >= 0;
+                    const barHalfPct = Math.min(48, (Math.abs(coef) / maxAbsCoef) * 48);
+
+                    return (
+                      <div key={f.name} className={`p-3.5 rounded-xl space-y-2 ${innerCardCls}`}>
+                        <div className="flex flex-col md:flex-row md:items-center gap-3">
+                          {/* Feature Label */}
+                          <div className="md:w-56 shrink-0">
+                            <span className="font-mono font-bold text-indigo-400 text-xs">{f.name}</span>
+                            {f.scaler_mean != null && f.scaler_scale != null && (
+                              <span className={`block font-mono text-[10px] mt-0.5 ${mutedText}`}>
+                                &mu; = {Number(f.scaler_mean).toFixed(3)} &bull; &sigma; = {Number(f.scaler_scale).toFixed(3)}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Center-Zero Diverging Horizontal Bar */}
+                          <div className="flex-1 flex items-center gap-3">
+                            <div className={`relative flex-1 h-5 rounded-lg overflow-hidden ${isDark ? 'bg-[#070b14] border border-[#1b2542]' : 'bg-slate-200/70 border border-slate-300'}`}>
+                              {/* Center 0.00 Axis */}
+                              <div className={`absolute top-0 bottom-0 left-1/2 w-px z-10 ${isDark ? 'bg-slate-500/70' : 'bg-slate-500'}`} />
+                              {/* Directional Bar */}
+                              {isPositive ? (
+                                <div
+                                  className="absolute top-1 bottom-1 left-1/2 rounded-r bg-gradient-to-r from-emerald-600 to-emerald-400 transition-all"
+                                  style={{ width: `${barHalfPct}%` }}
+                                />
+                              ) : (
+                                <div
+                                  className="absolute top-1 bottom-1 right-1/2 rounded-l bg-gradient-to-l from-rose-600 to-rose-400 transition-all"
+                                  style={{ width: `${barHalfPct}%` }}
+                                />
+                              )}
+                            </div>
+
+                            <span
+                              className={`font-mono text-xs font-bold w-20 text-right shrink-0 ${
+                                isPositive ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {isPositive ? `+${coef.toFixed(4)}` : coef.toFixed(4)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+                          {f.description}
+                        </p>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {f.standardized_coefficient != null && (
-                          <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${cardCls} ${headingText}`}>
-                            coef: {f.standardized_coefficient > 0 ? `+${f.standardized_coefficient}` : f.standardized_coefficient}
-                          </span>
-                        )}
-                        <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${mutedText}`}>
-                          {f.data_type}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
+
+              {/* Multi-Model Grouped-CV Benchmark Comparison */}
+              {benchmarks.length > 0 && (
+                <div className={`rounded-2xl p-5 ${cardCls}`}>
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
+                    <div>
+                      <h3 className={`text-sm font-bold font-sora flex items-center gap-2 ${headingText}`}>
+                        <BarChart3 className="w-4 h-4 text-indigo-400" />
+                        <span>Multi-Model Grouped-CV Benchmark Comparison</span>
+                      </h3>
+                      <p className={`text-[11px] mt-0.5 ${mutedText}`}>
+                        25-split (5&times;5) StratifiedGroupKFold evaluation across Dummy Baseline, LR v2 Collinear, Deployed LR v3 Hardened, and Random Forest v3.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {[
+                        { id: 'ranking', label: 'Ranking (ROC & PR-AUC)' },
+                        { id: 'classification', label: 'Decision Quality (τ=0.60)' },
+                        { id: 'calibration', label: 'Calibration (Lower Better)' },
+                      ].map((v) => (
+                        <button
+                          key={v.id}
+                          type="button"
+                          onClick={() => setMlBenchmarkView(v.id)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer ${
+                            mlBenchmarkView === v.id
+                              ? 'bg-indigo-600 text-white border-indigo-500'
+                              : `${innerCardCls} ${mutedText} hover:text-indigo-400`
+                          }`}
+                        >
+                          {v.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Visual Grouped Horizontal Bars */}
+                  <div className="space-y-3 mb-5">
+                    {benchmarks.map((b) => {
+                      const metricA =
+                        mlBenchmarkView === 'ranking'
+                          ? { label: 'ROC-AUC', mean: b.roc_auc_mean, std: b.roc_auc_std, maxScale: 1.0, color: 'bg-indigo-500' }
+                          : mlBenchmarkView === 'classification'
+                          ? { label: 'Balanced Acc', mean: b.balanced_accuracy_tau60_mean, std: b.balanced_accuracy_tau60_std, maxScale: 1.0, color: 'bg-emerald-500' }
+                          : { label: 'Brier Score', mean: b.brier_score_mean, std: b.brier_score_std, maxScale: 0.30, color: 'bg-cyan-500' };
+
+                      const metricB =
+                        mlBenchmarkView === 'ranking'
+                          ? { label: 'PR-AUC', mean: b.pr_auc_mean, std: b.pr_auc_std, maxScale: 1.0, color: 'bg-cyan-500' }
+                          : mlBenchmarkView === 'classification'
+                          ? { label: 'Macro F1', mean: b.macro_f1_tau60_mean, std: b.macro_f1_tau60_std, maxScale: 1.0, color: 'bg-blue-500' }
+                          : { label: 'Log Loss', mean: b.log_loss_mean, std: b.log_loss_std, maxScale: 0.75, color: 'bg-amber-500' };
+
+                      const pctA = Math.min(100, Math.max(0, (Number(metricA.mean || 0) / metricA.maxScale) * 100));
+                      const pctB = Math.min(100, Math.max(0, (Number(metricB.mean || 0) / metricB.maxScale) * 100));
+
+                      return (
+                        <div
+                          key={b.model}
+                          className={`p-3.5 rounded-xl border ${
+                            b.is_deployed
+                              ? isDark
+                                ? 'bg-indigo-950/30 border-indigo-500/40'
+                                : 'bg-indigo-50/70 border-indigo-300'
+                              : innerCardCls
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                            <div className="flex items-center gap-2">
+                              <span className={`text-xs font-bold ${headingText}`}>{b.display_name || b.model}</span>
+                              {b.is_deployed && (
+                                <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-emerald-600 text-white">
+                                  Deployed
+                                </span>
+                              )}
+                            </div>
+                            <span className={`font-mono text-[10px] ${mutedText}`}>{b.model}</span>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                            {[metricA, metricB].map((metric, mIdx) => {
+                              const widthPct = mIdx === 0 ? pctA : pctB;
+                              return (
+                                <div key={metric.label} className="space-y-1">
+                                  <div className="flex items-center justify-between">
+                                    <span className={mutedText}>{metric.label}</span>
+                                    <span className={`font-mono font-semibold ${headingText}`}>
+                                      {metric.mean != null ? Number(metric.mean).toFixed(4) : '—'}
+                                      {metric.std != null && (
+                                        <span className={`font-normal ml-1 ${mutedText}`}>
+                                          &plusmn; {Number(metric.std).toFixed(4)}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div className={`w-full h-2 rounded-full overflow-hidden ${isDark ? 'bg-[#070b14]' : 'bg-slate-200'}`}>
+                                    <div className={`h-full rounded-full ${metric.color} transition-all`} style={{ width: `${widthPct}%` }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Complete Benchmark Summary Table */}
+                  <div className={`overflow-x-auto rounded-xl border ${isDark ? 'border-[#1b2542]' : 'border-slate-200'}`}>
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className={`border-b text-[10px] font-bold uppercase tracking-wider ${
+                          isDark ? 'border-[#1b2542] bg-[#070b14] text-slate-400' : 'border-slate-200 bg-slate-100 text-slate-600'
+                        }`}>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Model</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">ROC-AUC</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">PR-AUC</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Bal. Acc (&tau;=0.60)</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Macro F1</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Precision</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Brier Score</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">ECE (10-bin)</th>
+                        </tr>
+                      </thead>
+                      <tbody className={`divide-y ${isDark ? 'divide-[#1b2542]/60' : 'divide-slate-200'}`}>
+                        {benchmarks.map((b) => (
+                          <tr
+                            key={`tbl-${b.model}`}
+                            className={
+                              b.is_deployed
+                                ? isDark ? 'bg-indigo-950/25' : 'bg-indigo-50/60'
+                                : ''
+                            }
+                          >
+                            <td className={`py-2.5 px-3 font-semibold whitespace-nowrap ${headingText}`}>
+                              <span>{b.display_name || b.model}</span>
+                              {b.is_deployed && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-emerald-600 text-white">
+                                  Active
+                                </span>
+                              )}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.roc_auc_mean != null ? Number(b.roc_auc_mean).toFixed(4) : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.pr_auc_mean != null ? Number(b.pr_auc_mean).toFixed(4) : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.balanced_accuracy_tau60_mean != null ? `${(Number(b.balanced_accuracy_tau60_mean) * 100).toFixed(1)}%` : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.macro_f1_tau60_mean != null ? `${(Number(b.macro_f1_tau60_mean) * 100).toFixed(1)}%` : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.precision_tau60_mean != null ? `${(Number(b.precision_tau60_mean) * 100).toFixed(1)}%` : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${headingText}`}>
+                              {b.brier_score_mean != null ? Number(b.brier_score_mean).toFixed(4) : '—'}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-mono ${mutedText}`}>
+                              {b.ece_10bin_mean != null ? Number(b.ece_10bin_mean).toFixed(4) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Live Stage 2 Inference Audit Stream */}
+              <div className={`rounded-2xl p-5 ${cardCls}`}>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+                  <div>
+                    <h3 className={`text-sm font-bold font-sora flex items-center gap-2 ${headingText}`}>
+                      <Cpu className="w-4 h-4 text-indigo-400" />
+                      <span>Live Stage 2 LR v3 Inference Audit Stream</span>
+                    </h3>
+                    <p className={`text-[11px] mt-0.5 ${mutedText}`}>
+                      Latest {recentInferences.length} Stage 2 suitability predictions logged to <code className="font-mono">stage2_inference_logs</code> with their 5-feature engineered input vectors.
+                    </p>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold font-mono ${innerCardCls} ${headingText}`}>
+                    Showing {recentInferences.length} of {s2Total} total
+                  </span>
+                </div>
+
+                {recentInferences.length === 0 ? (
+                  <div className={`py-8 px-4 rounded-xl border border-dashed text-center ${
+                    isDark ? 'bg-[#070b14] border-[#1b2542]' : 'bg-slate-50 border-slate-300'
+                  }`}>
+                    <Cpu className={`w-8 h-8 mx-auto mb-2 ${mutedText}`} />
+                    <p className={`text-xs font-semibold ${headingText}`}>No Live Stage 2 Inferences Logged Yet</p>
+                    <p className={`text-[11px] mt-1 max-w-md mx-auto ${mutedText}`}>
+                      When a Workforce Officer reviews eligible applicants for an active task, Stage 2 LR v3 predictions and their 5-feature snapshots are automatically recorded here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className={`overflow-x-auto rounded-xl border ${isDark ? 'border-[#1b2542]' : 'border-slate-200'}`}>
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className={`border-b text-[10px] font-bold uppercase tracking-wider ${
+                          isDark ? 'border-[#1b2542] bg-[#070b14] text-slate-400' : 'border-slate-200 bg-slate-100 text-slate-600'
+                        }`}>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Evaluated At</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Candidate</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Task</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Fit Score</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">Advisory Tier</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">5-Feature Input Snapshot</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Model</th>
+                        </tr>
+                      </thead>
+                      <tbody className={`divide-y ${isDark ? 'divide-[#1b2542]/60' : 'divide-slate-200'}`}>
+                        {recentInferences.map((inf) => {
+                          const snap = inf.feature_snapshot || {};
+                          const pctVal = Number(inf.suitability_percent ?? 0);
+                          const tierCode = inf.advisory_tier_code;
+                          const badgeCls =
+                            tierCode === 'strong'
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                              : tierCode === 'moderate'
+                              ? 'bg-blue-950/70 text-blue-300 border-blue-500/40'
+                              : 'bg-amber-950/70 text-amber-300 border-amber-500/40';
+                          const barCls =
+                            tierCode === 'strong'
+                              ? 'bg-emerald-500'
+                              : tierCode === 'moderate'
+                              ? 'bg-blue-500'
+                              : 'bg-amber-500';
+
+                          return (
+                            <tr key={inf.inference_id} className={isDark ? 'hover:bg-[#111933]/60' : 'hover:bg-slate-50'}>
+                              <td className={`py-2.5 px-3 whitespace-nowrap text-[11px] ${mutedText}`}>
+                                {inf.evaluated_at ? new Date(inf.evaluated_at).toLocaleString() : '—'}
+                              </td>
+                              <td className={`py-2.5 px-3 font-semibold whitespace-nowrap ${headingText}`}>
+                                {inf.agent_name || `Agent #${inf.agent_id}`}
+                              </td>
+                              <td className={`py-2.5 px-3 max-w-[200px] truncate ${mutedText}`} title={inf.task_name || ''}>
+                                {inf.task_name || `Task #${inf.task_id}`}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <div className="flex items-center gap-2">
+                                  <span className={`font-mono font-bold ${headingText}`}>{pctVal.toFixed(1)}%</span>
+                                  <div className={`w-16 h-1.5 rounded-full overflow-hidden ${isDark ? 'bg-[#151f38]' : 'bg-slate-200'}`}>
+                                    <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Math.min(100, Math.max(0, pctVal))}%` }} />
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${badgeCls}`}>
+                                  {inf.advisory_tier}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="flex items-center gap-1 flex-wrap font-mono text-[10px]">
+                                  {[
+                                    { k: 'w_m', v: snap.weighted_skill_margin },
+                                    { k: 'min_m', v: snap.min_skill_margin },
+                                    { k: 'def', v: snap.deficit_competencies_ratio },
+                                    { k: 'exp', v: snap.exp_surplus_tanh },
+                                    { k: 'diff', v: snap.difficulty_tier },
+                                  ].map((p) => (
+                                    <span
+                                      key={p.k}
+                                      className={`px-1.5 py-0.5 rounded ${
+                                        isDark ? 'bg-[#070b14] text-slate-300 border border-[#1b2542]' : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                      }`}
+                                    >
+                                      {p.k}:{p.v != null ? Number(p.v).toFixed(2) : '—'}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className={`py-2.5 px-3 text-right font-mono text-[10px] whitespace-nowrap ${mutedText}`}>
+                                v{inf.model_version} (&tau;={Number(inf.applied_threshold ?? 0.60).toFixed(2)})
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* =============================================================== */}
           {/* CREDENTIAL GOVERNANCE TAB */}
           {/* =============================================================== */}
           {activeTab === 'credentials' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
                 <div className={`rounded-2xl p-4 ${cardCls}`}>
                   <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Total Credentials</span>
                   <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
@@ -2559,6 +3041,21 @@ export const PlatformAdminDashboard = () => {
                   </p>
                   <span className={`text-[10px] ${mutedText}`}>
                     URLs: {credentialGov?.summary?.with_url_count ?? 0} &bull; Both: {credentialGov?.summary?.with_both_count ?? 0}
+                  </span>
+                </div>
+                <div className={`rounded-2xl p-4 ${cardCls}`}>
+                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Flagged Duplicate Files</span>
+                  <p
+                    className={`text-2xl font-bold font-sora mt-1 ${
+                      (credentialGov?.summary?.duplicate_flagged_count ?? 0) > 0
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                    }`}
+                  >
+                    {credentialGov?.summary?.duplicate_flagged_count ?? 0}
+                  </p>
+                  <span className={`text-[10px] ${mutedText}`}>
+                    Cross-agent SHA-256 matches
                   </span>
                 </div>
               </div>
@@ -2609,6 +3106,15 @@ export const PlatformAdminDashboard = () => {
                                     URL Provided
                                   </span>
                                 )}
+                                {item.is_duplicate_document && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/70 text-rose-300 border border-rose-500/40 text-[10px] font-semibold"
+                                    title={`Matches: ${(item.duplicate_matches || []).map((m) => `${m.agent_name} (${m.certificate_number})`).join(', ')}`}
+                                  >
+                                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                                    <span>Duplicate SHA-256 ({item.document_sha256_short}&hellip;)</span>
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="py-3 px-4">
@@ -2632,140 +3138,6 @@ export const PlatformAdminDashboard = () => {
                           </td>
                         </tr>
                       )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* =============================================================== */}
-          {/* SKILLS CATALOGUE & AGENT COVERAGE TAB */}
-          {/* =============================================================== */}
-          {activeTab === 'skills' && (
-            <div className="space-y-6">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                <div className={`rounded-2xl p-4 ${cardCls}`}>
-                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Active Catalogue Skills</span>
-                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
-                    {skillsGov?.governance?.summary?.active_skills ?? 0}
-                  </p>
-                  <span className={`text-[10px] ${mutedText}`}>
-                    Inactive: {skillsGov?.governance?.summary?.inactive_skills ?? 0}
-                  </span>
-                </div>
-                <div className={`rounded-2xl p-4 ${cardCls}`}>
-                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Agents With Skills</span>
-                  <p className="text-2xl font-bold font-sora mt-1 text-indigo-400">
-                    {skillsGov?.governance?.summary?.agents_with_skills ?? 0}
-                    <span className={`text-xs font-normal ml-1 ${mutedText}`}>
-                      / {skillsGov?.governance?.summary?.total_agents ?? 0}
-                    </span>
-                  </p>
-                </div>
-                <div className={`rounded-2xl p-4 ${cardCls}`}>
-                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Agents With Categories</span>
-                  <p className="text-2xl font-bold font-sora mt-1 text-emerald-400">
-                    {skillsGov?.governance?.summary?.agents_with_categories ?? 0}
-                    <span className={`text-xs font-normal ml-1 ${mutedText}`}>
-                      / {skillsGov?.governance?.summary?.total_agents ?? 0}
-                    </span>
-                  </p>
-                </div>
-                <div className={`rounded-2xl p-4 ${cardCls}`}>
-                  <span className={`text-[11px] uppercase font-bold ${mutedText}`}>Categories Governed</span>
-                  <p className={`text-2xl font-bold font-sora mt-1 ${headingText}`}>
-                    {skillsGov?.categories?.length ?? 0}
-                  </p>
-                </div>
-              </div>
-
-              {/* Add Skill Form */}
-              <form onSubmit={handleCreateSkill} className={`rounded-2xl p-5 ${cardCls} space-y-4`}>
-                <h3 className={`text-sm font-bold font-sora ${headingText}`}>Add Standardised Skill to Catalogue</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <input
-                    type="text"
-                    placeholder="Skill name (e.g. CRM Management)"
-                    value={newSkillForm.skill_name}
-                    onChange={(e) => setNewSkillForm({ ...newSkillForm, skill_name: e.target.value })}
-                    className={`px-3 py-2 rounded-xl text-xs ${inputCls}`}
-                    required
-                  />
-                  <select
-                    value={newSkillForm.category_id}
-                    onChange={(e) => setNewSkillForm({ ...newSkillForm, category_id: e.target.value })}
-                    className={`px-3 py-2 rounded-xl text-xs ${inputCls}`}
-                    required
-                  >
-                    {(skillsGov?.categories || []).map((c) => (
-                      <option key={c.category_id} value={String(c.category_id)}>{c.category_name}</option>
-                    ))}
-                  </select>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      placeholder="Short description (optional)"
-                      value={newSkillForm.description}
-                      onChange={(e) => setNewSkillForm({ ...newSkillForm, description: e.target.value })}
-                      className={`flex-1 px-3 py-2 rounded-xl text-xs ${inputCls}`}
-                    />
-                    <button
-                      type="submit"
-                      disabled={isCreatingSkill}
-                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer disabled:opacity-50"
-                    >
-                      {isCreatingSkill ? 'Adding...' : 'Add Skill'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {/* Catalogue Table */}
-              <div className={`rounded-2xl overflow-hidden ${cardCls}`}>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className={tableHeadCls}>
-                        <th className="py-3 px-4">Skill Name</th>
-                        <th className="py-3 px-4">Category</th>
-                        <th className="py-3 px-4">Agent Profiles</th>
-                        <th className="py-3 px-4">Task Tags</th>
-                        <th className="py-3 px-4">Status</th>
-                        <th className="py-3 px-4 text-right">Governance</th>
-                      </tr>
-                    </thead>
-                    <tbody className={`divide-y ${dividerCls}`}>
-                      {(skillsGov?.catalogue || []).map((sk) => (
-                        <tr key={sk.skill_id} className={tableRowHover}>
-                          <td className="py-3 px-4">
-                            <p className={`font-semibold ${headingText}`}>{sk.skill_name}</p>
-                            {sk.description && <p className={`text-[11px] ${mutedText}`}>{sk.description}</p>}
-                          </td>
-                          <td className="py-3 px-4">{sk.category_name}</td>
-                          <td className="py-3 px-4 font-mono">{sk.agent_count ?? 0}</td>
-                          <td className="py-3 px-4 font-mono">{sk.task_count ?? 0}</td>
-                          <td className="py-3 px-4">
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                              sk.is_active
-                                ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
-                                : 'bg-slate-800 text-slate-400 border border-slate-700'
-                            }`}>
-                              {sk.is_active ? 'ACTIVE' : 'INACTIVE'}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              disabled={actionLoading === `skill-${sk.skill_id}`}
-                              onClick={() => handleToggleSkillActive(sk)}
-                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-600 hover:text-white cursor-pointer"
-                            >
-                              {sk.is_active ? 'Deactivate' : 'Activate'}
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
                     </tbody>
                   </table>
                 </div>

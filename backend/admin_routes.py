@@ -18,6 +18,11 @@ from backend.db import (
     update_task_application_status,
     assign_task_application,
     unassign_task_application,
+    complete_task_assignment,
+    cancel_task_assignment,
+    get_admin_task_assignments,
+    get_admin_all_assignments,
+    EligibilityViolationError,
     schedule_application_live_check,
     complete_application_live_check,
     get_admin_assessments,
@@ -28,6 +33,7 @@ from backend.db import (
     review_agent_certification,
     review_agent_experience,
     get_agent_profile_data,
+    get_admin_agent_dossier,
     admin_override_assessment_attempt,
     get_agent_assessment_history,
     get_assessment_topics_list,
@@ -132,25 +138,15 @@ def admin_agents():
 
 @admin_bp.route("/agents/<int:agent_id>/profile", methods=["GET"])
 def admin_agent_profile(agent_id):
-    """Fetch comprehensive profile data for an agent (contact, exp, certs, assessments)."""
-    user_id, _role, err = get_authenticated_admin()
+    """Fetch comprehensive dossier for an agent (contact, exp, certs, topic assessments, past tasks)."""
+    _user_id, _role, err = get_authenticated_admin()
     if err:
         return err
 
     try:
-        conn = get_mysql_connection()
-        if not conn:
-            return jsonify({"success": False, "error": "Database unavailable"}), 503
-        with conn.cursor() as cur:
-            cur.execute("SELECT user_id FROM agents WHERE agent_id = %s LIMIT 1", (agent_id,))
-            row = cur.fetchone()
-            if not row:
-                return jsonify({"success": False, "error": "Agent not found"}), 404
-            agent_user_id = row["user_id"] if isinstance(row, dict) else row[0]
-
-        profile = get_agent_profile_data(agent_user_id)
+        profile = get_admin_agent_dossier(agent_id)
         if not profile:
-            return jsonify({"success": False, "error": "Agent profile not found"}), 404
+            return jsonify({"success": False, "error": "Agent not found"}), 404
 
         return jsonify({"success": True, "data": profile}), 200
     except Exception as e:
@@ -330,8 +326,9 @@ def admin_get_task_applications(task_id):
 @admin_bp.route("/applications/<int:application_id>/assign", methods=["POST"])
 def admin_assign_task_application(application_id):
     """
-    Assign a task application to an applicant.
-    Authoritatively validates eligibility prerequisites before updating.
+    Formally assign a task application to an eligible applicant.
+    Authoritatively validates all deterministic Stage 1 requirements before creating
+    the formal `task_assignments` record.
     """
     user_id, _role, err = get_authenticated_admin()
     if err:
@@ -340,12 +337,37 @@ def admin_assign_task_application(application_id):
     try:
         body = request.get_json(silent=True) or {}
         override_reason = body.get("override_reason")
-        res = assign_task_application(application_id, admin_user_id=user_id, override_reason=override_reason)
+        assignment_data = {
+            key: body.get(key)
+            for key in (
+                "start_date",
+                "end_date",
+                "assignment_instructions",
+                "contact_name",
+                "contact_email",
+                "contact_phone",
+                "assignment_terms",
+            )
+            if key in body
+        }
+        res = assign_task_application(
+            application_id,
+            admin_user_id=user_id,
+            override_reason=override_reason,
+            assignment_data=assignment_data,
+        )
         return jsonify({
             "success": True,
             "message": "Task successfully assigned to applicant.",
             "data": res
         }), 200
+    except EligibilityViolationError as ev:
+        return jsonify({
+            "success": False,
+            "error": str(ev),
+            "unmet_requirements": ev.unmet_requirements,
+            "eligibility": ev.eligibility,
+        }), 400
     except ValueError as ve:
         return jsonify({"success": False, "error": str(ve)}), 400
     except Exception as e:
@@ -373,6 +395,103 @@ def admin_unassign_task_application(application_id):
         return jsonify({"success": False, "error": str(ve)}), 400
     except Exception as e:
         logger.error(f"Error cancelling assignment for application {application_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/assignments", methods=["GET"])
+def admin_get_all_assignments():
+    """List formal task assignments across all tasks for the Workforce Officer Assignments tab."""
+    _user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    status_filter = request.args.get("status")
+    try:
+        rows = get_admin_all_assignments(status_filter=status_filter)
+        active_count = sum(1 for r in rows if r.get("assignment_status") == "ASSIGNED")
+        completed_count = sum(1 for r in rows if r.get("assignment_status") == "COMPLETED")
+        cancelled_count = sum(1 for r in rows if r.get("assignment_status") == "CANCELLED")
+        return jsonify({
+            "success": True,
+            "data": rows,
+            "count": len(rows),
+            "active_count": active_count,
+            "completed_count": completed_count,
+            "cancelled_count": cancelled_count,
+        }), 200
+    except Exception as e:
+        logger.error(f"Error fetching all assignments: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/tasks/<int:task_id>/assignments", methods=["GET"])
+def admin_get_task_assignments(task_id):
+    """List formal assignment records (ASSIGNED, COMPLETED, CANCELLED) for a task."""
+    _user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    try:
+        rows = get_admin_task_assignments(task_id)
+        return jsonify({"success": True, "data": rows, "count": len(rows)}), 200
+    except Exception as e:
+        logger.error(f"Error fetching assignments for task {task_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/assignments/<int:assignment_id>/complete", methods=["POST"])
+def admin_complete_task_assignment(assignment_id):
+    """Mark an active assignment as COMPLETED."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    try:
+        body = request.get_json(silent=True) or {}
+        notes = body.get("completion_notes") or body.get("notes")
+        performance_rating = (
+            body.get("performance_rating")
+            if "performance_rating" in body
+            else body.get("rating")
+        )
+        res = complete_task_assignment(
+            assignment_id,
+            admin_user_id=user_id,
+            completion_notes=notes,
+            performance_rating=performance_rating,
+        )
+        return jsonify({
+            "success": True,
+            "message": "Assignment marked as completed.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error completing assignment {assignment_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@admin_bp.route("/assignments/<int:assignment_id>/cancel", methods=["POST"])
+def admin_cancel_task_assignment(assignment_id):
+    """Cancel an active assignment by assignment ID and reopen task slot if applicable."""
+    user_id, _role, err = get_authenticated_admin()
+    if err:
+        return err
+
+    try:
+        body = request.get_json(silent=True) or {}
+        reason = body.get("reason")
+        res = cancel_task_assignment(assignment_id, admin_user_id=user_id, reason=reason)
+        return jsonify({
+            "success": True,
+            "message": "Assignment cancelled. Application returned to Shortlisted.",
+            "data": res,
+        }), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+    except Exception as e:
+        logger.error(f"Error cancelling assignment {assignment_id}: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 

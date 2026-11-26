@@ -381,6 +381,45 @@ CREATE TABLE IF NOT EXISTS `task_applications` (
   CONSTRAINT `task_applications_ibfk_2` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`task_id`) ON DELETE CASCADE
 ) ENGINE=InnoDB AUTO_INCREMENT=9 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Table: task_assignments
+CREATE TABLE IF NOT EXISTS `task_assignments` (
+  `assignment_id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `application_id` bigint unsigned NOT NULL,
+  `task_id` int unsigned NOT NULL,
+  `agent_id` int unsigned NOT NULL,
+  `assigned_by` int unsigned NOT NULL,
+  `assignment_status` enum('ASSIGNED','COMPLETED','CANCELLED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ASSIGNED',
+  `assigned_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `start_date` date DEFAULT NULL,
+  `end_date` date DEFAULT NULL,
+  `assignment_instructions` text COLLATE utf8mb4_unicode_ci,
+  `contact_name` varchar(150) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `contact_email` varchar(150) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `contact_phone` varchar(50) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `assignment_terms_json` json DEFAULT NULL,
+  `original_task_snapshot_json` json DEFAULT NULL,
+  `eligibility_snapshot_json` json DEFAULT NULL,
+  `completed_at` datetime DEFAULT NULL,
+  `completed_by` int unsigned DEFAULT NULL,
+  `completion_notes` text COLLATE utf8mb4_unicode_ci,
+  `performance_rating` decimal(2,1) DEFAULT NULL,
+  `cancelled_at` datetime DEFAULT NULL,
+  `cancelled_by` int unsigned DEFAULT NULL,
+  `cancellation_reason` text COLLATE utf8mb4_unicode_ci,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`assignment_id`),
+  KEY `idx_ta_application` (`application_id`),
+  KEY `idx_ta_task_status` (`task_id`, `assignment_status`),
+  KEY `idx_ta_agent_status` (`agent_id`, `assignment_status`),
+  KEY `idx_ta_agent_completed` (`agent_id`, `assignment_status`, `completed_at`),
+  KEY `idx_ta_assigned_by` (`assigned_by`),
+  CONSTRAINT `fk_assignment_application` FOREIGN KEY (`application_id`) REFERENCES `task_applications` (`application_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_task` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`task_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_agent` FOREIGN KEY (`agent_id`) REFERENCES `agents` (`agent_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_assigned_by` FOREIGN KEY (`assigned_by`) REFERENCES `users` (`user_id`) ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Table: task_recommendations
 CREATE TABLE IF NOT EXISTS `task_recommendations` (
   `recommendation_id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -537,6 +576,29 @@ CREATE TABLE IF NOT EXISTS `user_sessions` (
   KEY `idx_user_sessions_status_inactivity` (`status`, `inactivity_expires_at`),
   KEY `idx_user_sessions_status_absolute` (`status`, `absolute_expires_at`),
   CONSTRAINT `fk_user_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`user_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: notifications
+CREATE TABLE IF NOT EXISTS `notifications` (
+  `notification_id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `user_id` int unsigned NOT NULL,
+  `notification_type` enum('TASK_ASSIGNED','APPLICATION_UNDER_REVIEW','APPLICATION_SHORTLISTED','APPLICATION_REJECTED','ASSIGNMENT_COMPLETED','ASSIGNMENT_CANCELLED','SYSTEM') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'SYSTEM',
+  `title` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `message` text COLLATE utf8mb4_unicode_ci NOT NULL,
+  `action_url` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `related_task_id` int unsigned DEFAULT NULL,
+  `related_application_id` bigint unsigned DEFAULT NULL,
+  `related_assignment_id` bigint unsigned DEFAULT NULL,
+  `is_read` tinyint(1) NOT NULL DEFAULT '0',
+  `read_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`notification_id`),
+  KEY `idx_notifications_user_read_created` (`user_id`, `is_read`, `created_at`),
+  KEY `idx_notifications_assignment` (`related_assignment_id`),
+  CONSTRAINT `fk_notifications_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`user_id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_notifications_task` FOREIGN KEY (`related_task_id`) REFERENCES `tasks` (`task_id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_notifications_application` FOREIGN KEY (`related_application_id`) REFERENCES `task_applications` (`application_id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_notifications_assignment` FOREIGN KEY (`related_assignment_id`) REFERENCES `task_assignments` (`assignment_id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- View: v_eligibility_summary

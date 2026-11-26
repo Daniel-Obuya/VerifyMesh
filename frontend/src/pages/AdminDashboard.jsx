@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { 
   LayoutGrid, 
   User, 
@@ -33,7 +33,9 @@ import {
   XCircle,
   BrainCircuit,
   Shield,
-  Video
+  Video,
+  FileText,
+  ArrowUpDown
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BrandLogo } from '../components/auth/BrandLogo';
@@ -43,13 +45,29 @@ import { Alert } from '../components/ui/Alert';
 import { adminService } from '../services/adminService';
 import { ActiveSessionsPanel } from '../components/common/ActiveSessionsPanel';
 import { ChangePasswordPanel } from '../components/common/ChangePasswordPanel';
+import { AssignmentConfirmationModal } from '../components/admin/AssignmentConfirmationModal';
+import { AssignmentsTablePanel } from '../components/admin/AssignmentsTablePanel';
+import { AgentDossierModal } from '../components/admin/AgentDossierModal';
+
+const VALID_TABS = ['overview', 'agents', 'tasks', 'assignments', 'verifications'];
 
 export const AdminDashboard = () => {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  // Navigation tab
-  const [activeTab, setActiveTab] = useState('overview');
+  const resolveTabParam = (tabParam) => {
+    if (tabParam === 'reviews') return 'assignments';
+    return VALID_TABS.includes(tabParam) ? tabParam : 'overview';
+  };
+
+  // Navigation tab derived from ?tab=... so redirects and refreshes preserve the requested tab
+  const activeTab = resolveTabParam(searchParams.get('tab'));
+
+  const selectTab = (tabId) => {
+    const nextTab = resolveTabParam(tabId);
+    setSearchParams(nextTab === 'overview' ? {} : { tab: nextTab }, { replace: true });
+  };
   const [toastMessage, setToastMessage] = useState(null);
 
   // Sidebar collapsible state matching AgentDashboard and ProfilePage
@@ -67,6 +85,7 @@ export const AdminDashboard = () => {
   const [taskMetadata, setTaskMetadata] = useState({ categories: [], certifications: [], skills: [] });
   const [assessmentsList, setAssessmentsList] = useState([]);
   const [reviewsList, setReviewsList] = useState([]);
+  const [assignmentsList, setAssignmentsList] = useState([]);
   const [verificationsData, setVerificationsData] = useState({ certifications: [], experiences: [] });
   const [isReviewingAction, setIsReviewingAction] = useState(false);
   const [rejectionModal, setRejectionModal] = useState({
@@ -140,10 +159,17 @@ export const AdminDashboard = () => {
   const [isLoadingApplicants, setIsLoadingApplicants] = useState(false);
   const [isActionProcessing, setIsActionProcessing] = useState(false);
   const [expandedCompetencies, setExpandedCompetencies] = useState({});
-  const [assignWarningModal, setAssignWarningModal] = useState({
+  const [assignConfirmModal, setAssignConfirmModal] = useState({
     isOpen: false,
     applicant: null,
-    overrideReason: '',
+    error: null,
+    unmetRequirements: [],
+  });
+  const [assignmentActionForm, setAssignmentActionForm] = useState({
+    type: null, // 'complete' | 'cancel'
+    applicationId: null,
+    assignmentId: null,
+    notes: '',
   });
   const [liveCheckForm, setLiveCheckForm] = useState({
     applicationId: null,
@@ -155,6 +181,91 @@ export const AdminDashboard = () => {
   const [isMySessionsOpen, setIsMySessionsOpen] = useState(false);
   const [expandedTaskDescriptions, setExpandedTaskDescriptions] = useState({});
   const [taskToCancel, setTaskToCancel] = useState(null);
+  const [applicantSortBy, setApplicantSortBy] = useState('fit_desc');
+  const [applicantEligibilityFilter, setApplicantEligibilityFilter] = useState('ALL');
+  const [highlightedApplicantId, setHighlightedApplicantId] = useState(null);
+
+  const applicantSummary = useMemo(() => {
+    const total = taskApplicants.length;
+    const eligibleList = taskApplicants.filter(a => Boolean(a.meets_prerequisites));
+    const eligibleCount = eligibleList.length;
+    const ineligibleCount = total - eligibleCount;
+    const assignedCount = taskApplicants.filter(a => a.status === 'Assigned').length;
+    const scoredEligible = eligibleList
+      .filter(a => a.suitability_percent !== null && a.suitability_percent !== undefined)
+      .sort((a, b) => (b.suitability_score ?? 0) - (a.suitability_score ?? 0));
+    const topApplicant = scoredEligible.length > 0 ? scoredEligible[0] : null;
+    return {
+      total,
+      eligibleCount,
+      ineligibleCount,
+      assignedCount,
+      topApplicant,
+    };
+  }, [taskApplicants]);
+
+  const displayedApplicants = useMemo(() => {
+    const filtered = taskApplicants.filter(app => {
+      if (applicantEligibilityFilter === 'ELIGIBLE') return Boolean(app.meets_prerequisites);
+      if (applicantEligibilityFilter === 'INELIGIBLE') return !app.meets_prerequisites;
+      return true;
+    });
+
+    const getAppliedTimestamp = (app) => {
+      if (!app?.applied_at) return 0;
+      const ms = new Date(app.applied_at).getTime();
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+
+    return [...filtered].sort((a, b) => {
+      const aEligible = a.meets_prerequisites ? 1 : 0;
+      const bEligible = b.meets_prerequisites ? 1 : 0;
+      const aFit = a.meets_prerequisites && a.suitability_score !== null && a.suitability_score !== undefined
+        ? Number(a.suitability_score)
+        : -1;
+      const bFit = b.meets_prerequisites && b.suitability_score !== null && b.suitability_score !== undefined
+        ? Number(b.suitability_score)
+        : -1;
+      const aScore = a.latest_score !== null && a.latest_score !== undefined ? Number(a.latest_score) : -1;
+      const bScore = b.latest_score !== null && b.latest_score !== undefined ? Number(b.latest_score) : -1;
+      const aExp = Number(a.experience_months ?? 0);
+      const bExp = Number(b.experience_months ?? 0);
+
+      if (applicantSortBy === 'score_desc') {
+        if (bScore !== aScore) return bScore - aScore;
+        if (bFit !== aFit) return bFit - aFit;
+        return bExp - aExp;
+      }
+      if (applicantSortBy === 'exp_desc') {
+        if (bExp !== aExp) return bExp - aExp;
+        if (bFit !== aFit) return bFit - aFit;
+        return bScore - aScore;
+      }
+      if (applicantSortBy === 'applied_desc') {
+        const diff = getAppliedTimestamp(b) - getAppliedTimestamp(a);
+        if (diff !== 0) return diff;
+        return (b.application_id || 0) - (a.application_id || 0);
+      }
+
+      // Default: 'fit_desc' — Stage 1-eligible scored candidates highest Fit % first
+      if (bEligible !== aEligible) return bEligible - aEligible;
+      if (bFit !== aFit) return bFit - aFit;
+      if (bScore !== aScore) return bScore - aScore;
+      if (bExp !== aExp) return bExp - aExp;
+      return (a.application_id || 0) - (b.application_id || 0);
+    });
+  }, [taskApplicants, applicantEligibilityFilter, applicantSortBy]);
+
+  const scrollToApplicantCard = (applicationId) => {
+    setHighlightedApplicantId(applicationId);
+    const el = document.getElementById(`applicant-card-${applicationId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setTimeout(() => {
+      setHighlightedApplicantId(prev => (prev === applicationId ? null : prev));
+    }, 2200);
+  };
 
   const toggleCompetencyBreakdown = (appId) => {
     setExpandedCompetencies(prev => ({ ...prev, [appId]: !prev[appId] }));
@@ -165,13 +276,14 @@ export const AdminDashboard = () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [overviewRes, agentsRes, tasksRes, metaRes, assessmentsRes, reviewsRes, verifsRes, retakesRes] = await Promise.all([
+      const [overviewRes, agentsRes, tasksRes, metaRes, assessmentsRes, reviewsRes, assignmentsRes, verifsRes, retakesRes] = await Promise.all([
         adminService.getOverview().catch(() => null),
         adminService.getAgents().catch(() => null),
         adminService.getTasks().catch(() => null),
         adminService.getTaskMetadata().catch(() => null),
         adminService.getAssessments().catch(() => null),
         adminService.getReviews().catch(() => null),
+        adminService.getAllAssignments().catch(() => null),
         adminService.getPendingVerifications().catch(() => null),
         adminService.getRetakeRequests().catch(() => null)
       ]);
@@ -182,12 +294,43 @@ export const AdminDashboard = () => {
       if (metaRes?.data) setTaskMetadata(metaRes.data);
       if (assessmentsRes?.data) setAssessmentsList(assessmentsRes.data);
       if (reviewsRes?.data) setReviewsList(reviewsRes.data);
+      if (assignmentsRes?.data) setAssignmentsList(assignmentsRes.data);
       if (verifsRes?.data) setVerificationsData(verifsRes.data);
       if (retakesRes?.data) setRetakeRequests(retakesRes.data);
     } catch (err) {
       setError('Failed to load dashboard data. Please check connection and server status.');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleCompleteAssignmentFromPanel = async (assignmentId, notes, rating) => {
+    try {
+      await adminService.completeTaskAssignment(assignmentId, notes, rating);
+      const [asgRes, tasksRes] = await Promise.all([
+        adminService.getAllAssignments().catch(() => null),
+        adminService.getTasks().catch(() => null),
+      ]);
+      if (asgRes?.data) setAssignmentsList(asgRes.data);
+      if (tasksRes?.data) setTasksList(tasksRes.data);
+      showToast('Assignment marked completed and rating saved.');
+    } catch (err) {
+      showToast(err?.data?.error || err?.message || 'Failed to complete assignment.');
+    }
+  };
+
+  const handleCancelAssignmentFromPanel = async (assignmentId, reason) => {
+    try {
+      await adminService.cancelTaskAssignment(assignmentId, reason);
+      const [asgRes, tasksRes] = await Promise.all([
+        adminService.getAllAssignments().catch(() => null),
+        adminService.getTasks().catch(() => null),
+      ]);
+      if (asgRes?.data) setAssignmentsList(asgRes.data);
+      if (tasksRes?.data) setTasksList(tasksRes.data);
+      showToast('Assignment cancelled and slot reopened.');
+    } catch (err) {
+      showToast(err?.data?.error || err?.message || 'Failed to cancel assignment.');
     }
   };
 
@@ -315,6 +458,9 @@ export const AdminDashboard = () => {
   const pendingVerificationsCount = pendingCertsCount + pendingExpsCount + pendingRetakeRequestsCount;
 
   const pendingReviewsCount = overviewData?.pending_reviews ?? reviewsList.filter(r => r.review_status === 'PENDING').length;
+  const activeAssignmentsList = assignmentsList.filter(a => a.assignment_status === 'ASSIGNED');
+  const activeAssignmentsCount = activeAssignmentsList.length;
+  const completedAssignmentsCount = assignmentsList.filter(a => a.assignment_status === 'COMPLETED').length;
   const totalAssessments = overviewData?.total_assessments ?? assessmentsList.length;
   const passedAssessments = overviewData?.passed_assessments ?? assessmentsList.filter(a => a.passed === 1 || a.passed === true).length;
   const passRate = totalAssessments > 0 ? Math.round((passedAssessments / totalAssessments) * 100) : 0;
@@ -438,6 +584,9 @@ export const AdminDashboard = () => {
 
   // Task Applicants Modal Handlers
   const openApplicantsModal = async (task) => {
+    setApplicantSortBy('fit_desc');
+    setApplicantEligibilityFilter('ALL');
+    setHighlightedApplicantId(null);
     setSelectedTaskForApplicants(task);
     setIsApplicantsModalOpen(true);
     setIsLoadingApplicants(true);
@@ -457,27 +606,47 @@ export const AdminDashboard = () => {
     }
   };
 
-  const handleAssignTask = async (applicationId, overrideReason = null) => {
-    const applicant = taskApplicants.find(a => a.application_id === applicationId);
-    const appliedThreshold = applicant?.applied_threshold ?? applicant?.advisory_threshold ?? 0.60;
-    const isBelowThreshold = applicant?.suitability_score !== null && applicant?.suitability_score !== undefined && applicant?.suitability_score < appliedThreshold;
-
-    if (isBelowThreshold && !overrideReason) {
-      setAssignWarningModal({
-        isOpen: true,
-        applicant,
-        overrideReason: '',
-      });
+  const openAssignConfirmation = (applicant) => {
+    if (!applicant) return;
+    if (!applicant.meets_prerequisites) {
+      const firstUnmet =
+        Array.isArray(applicant.unmet_requirements) && applicant.unmet_requirements.length > 0
+          ? applicant.unmet_requirements[0]
+          : 'Applicant has unmet mandatory Stage 1 requirements.';
+      showToast(`Assignment blocked: ${firstUnmet}`);
       return;
     }
+    setAssignConfirmModal({
+      isOpen: true,
+      applicant,
+      error: null,
+      unmetRequirements: [],
+    });
+  };
+
+  const handleConfirmAssignment = async (assignmentPayload) => {
+    const applicant = assignConfirmModal.applicant;
+    if (!applicant) return;
 
     setIsActionProcessing(true);
+    setAssignConfirmModal(prev => ({ ...prev, error: null, unmetRequirements: [] }));
     try {
-      const payload = overrideReason ? { override_reason: overrideReason } : {};
-      const res = await adminService.assignTaskApplication(applicationId, payload);
+      const res = await adminService.assignTaskApplication(
+        applicant.application_id,
+        assignmentPayload || {}
+      );
       if (res?.success) {
-        showToast(overrideReason ? 'Task assigned with administrative override logged.' : 'Task successfully assigned to applicant!');
-        setAssignWarningModal({ isOpen: false, applicant: null, overrideReason: '' });
+        showToast(
+          assignmentPayload?.override_reason
+            ? 'Task formally assigned with advisory override justification logged.'
+            : 'Task formally assigned and confirmed!'
+        );
+        setAssignConfirmModal({
+          isOpen: false,
+          applicant: null,
+          error: null,
+          unmetRequirements: [],
+        });
         if (res?.data?.task_status) {
           setSelectedTaskForApplicants(prev =>
             prev
@@ -497,18 +666,61 @@ export const AdminDashboard = () => {
       }
     } catch (err) {
       console.error('Error assigning task:', err);
-      showToast(err?.response?.data?.error || err.message || 'Failed to assign task.');
+      const errData = err?.data || err?.response?.data || {};
+      const errMsg = errData.error || err.message || 'Failed to assign task.';
+      const unmet = Array.isArray(errData.unmet_requirements) ? errData.unmet_requirements : [];
+      setAssignConfirmModal(prev => ({
+        ...prev,
+        error: errMsg,
+        unmetRequirements: unmet,
+      }));
+      showToast(errMsg);
     } finally {
       setIsActionProcessing(false);
     }
   };
 
-  const handleUnassignTask = async (applicationId) => {
+  const handleCompleteAssignment = async (e) => {
+    if (e) e.preventDefault();
+    if (!assignmentActionForm.assignmentId) return;
+
     setIsActionProcessing(true);
     try {
-      const res = await adminService.unassignTaskApplication(applicationId, 'Authorised reassignment by Workforce Officer');
+      const res = await adminService.completeTaskAssignment(
+        assignmentActionForm.assignmentId,
+        assignmentActionForm.notes.trim()
+      );
+      if (res?.success) {
+        showToast('Assignment marked as completed.');
+        setAssignmentActionForm({ type: null, applicationId: null, assignmentId: null, notes: '' });
+        const appsRes = await adminService.getTaskApplicants(selectedTaskForApplicants.task_id);
+        if (appsRes?.data) setTaskApplicants(appsRes.data);
+        const tasksRes = await adminService.getTasks();
+        if (tasksRes?.data) setTasksList(tasksRes.data);
+      }
+    } catch (err) {
+      console.error('Error completing assignment:', err);
+      const errData = err?.data || err?.response?.data || {};
+      showToast(errData.error || err.message || 'Failed to complete assignment.');
+    } finally {
+      setIsActionProcessing(false);
+    }
+  };
+
+  const handleCancelAssignment = async (e) => {
+    if (e) e.preventDefault();
+    const { applicationId, assignmentId, notes } = assignmentActionForm;
+    if (!applicationId && !assignmentId) return;
+
+    const reasonText = notes.trim() || 'Authorised reassignment by Workforce Officer';
+    setIsActionProcessing(true);
+    try {
+      const res = assignmentId
+        ? await adminService.cancelTaskAssignment(assignmentId, reasonText)
+        : await adminService.unassignTaskApplication(applicationId, reasonText);
       if (res?.success) {
         showToast('Assignment cancelled. Position reopened.');
+        setAssignmentActionForm({ type: null, applicationId: null, assignmentId: null, notes: '' });
         if (res?.data?.task_status) {
           setSelectedTaskForApplicants(prev =>
             prev
@@ -528,7 +740,8 @@ export const AdminDashboard = () => {
       }
     } catch (err) {
       console.error('Error cancelling assignment:', err);
-      showToast(err?.response?.data?.error || err.message || 'Failed to cancel assignment.');
+      const errData = err?.data || err?.response?.data || {};
+      showToast(errData.error || err.message || 'Failed to cancel assignment.');
     } finally {
       setIsActionProcessing(false);
     }
@@ -661,12 +874,15 @@ export const AdminDashboard = () => {
       const matchesStatus = 
         agentStatusFilter === 'ALL' || agent.status === agentStatusFilter;
 
-      const matchesComp = 
-        agentCompFilter === 'ALL' || 
-        (agentCompFilter === 'UNASSESSED' ? !agent.predicted_competency :
-         agentCompFilter === 'ELIGIBLE' ? ['ELIGIBLE', 'COMPETENT', 'ADVANCED', 'Eligible', 'Competent', 'Advanced'].includes(agent.predicted_competency) :
-         agentCompFilter === 'NOT_ELIGIBLE' ? ['NOT_ELIGIBLE', 'NEEDS_IMPROVEMENT', 'BASIC', 'Not Eligible', 'Needs Improvement', 'Ineligible'].includes(agent.predicted_competency) :
-         agent.predicted_competency === agentCompFilter);
+      const matchesComp =
+        agentCompFilter === 'ALL' ||
+        (agentCompFilter === 'AVAILABLE'
+          ? Number(agent.active_assignments_count || 0) === 0
+          : agentCompFilter === 'ASSIGNED'
+          ? Number(agent.active_assignments_count || 0) > 0
+          : agentCompFilter === 'HAS_PAST_TASKS'
+          ? Number(agent.past_tasks_count || 0) > 0
+          : true);
 
       return matchesSearch && matchesStatus && matchesComp;
     });
@@ -889,7 +1105,7 @@ export const AdminDashboard = () => {
               { id: 'overview', label: 'Overview', icon: LayoutGrid, count: null },
               { id: 'agents', label: 'Agents', icon: Users, count: agentsList.length },
               { id: 'tasks', label: 'Tasks', icon: Briefcase, count: tasksList.length },
-              { id: 'reviews', label: 'Eligibility Reviews', icon: ShieldCheck, count: pendingReviewsCount, isAmber: true },
+              { id: 'assignments', label: 'Assignments', icon: CheckCircle2, count: activeAssignmentsCount },
               { id: 'verifications', label: 'Verifications', icon: Award, count: pendingVerificationsCount, isAmber: true }
             ].map((item) => {
               const Icon = item.icon;
@@ -898,7 +1114,7 @@ export const AdminDashboard = () => {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => selectTab(item.id)}
                   title={isSidebarCollapsed ? item.label : undefined}
                   className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                     isActive
@@ -1062,7 +1278,7 @@ export const AdminDashboard = () => {
                         {pendingVerificationsCount > 0 && (
                           <button
                             type="button"
-                            onClick={() => setActiveTab('verifications')}
+                            onClick={() => selectTab('verifications')}
                             className="text-[10px] font-semibold text-amber-400 hover:text-amber-300 underline cursor-pointer"
                           >
                             Review &rarr;
@@ -1086,7 +1302,7 @@ export const AdminDashboard = () => {
                         <p className="text-2xl font-bold font-sora text-white">{activeTasks}</p>
                         <button
                           type="button"
-                          onClick={() => setActiveTab('tasks')}
+                          onClick={() => selectTab('tasks')}
                           className="text-[10px] font-semibold text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
                         >
                           Manage &rarr;
@@ -1097,28 +1313,26 @@ export const AdminDashboard = () => {
                       </p>
                     </div>
 
-                    {/* KPI 5: Applications Under Review */}
+                    {/* KPI 5: Active Assignments */}
                     <div className="bg-[#0b1020] rounded-2xl p-4 sm:p-5 border border-[#1b2542] shadow-lg hover:border-[#2b3a67] transition-all flex flex-col justify-between">
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Candidate Reviews</span>
-                        <div className="w-7 h-7 rounded-lg bg-purple-950/70 text-purple-400 border border-purple-500/30 flex items-center justify-center">
-                          <ShieldCheck className="w-3.5 h-3.5" />
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Active Assignments</span>
+                        <div className="w-7 h-7 rounded-lg bg-emerald-950/70 text-emerald-400 border border-emerald-500/30 flex items-center justify-center">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
                         </div>
                       </div>
                       <div className="my-2 flex items-baseline justify-between">
-                        <p className="text-2xl font-bold font-sora text-white">{pendingReviewsCount}</p>
-                        {pendingReviewsCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('reviews')}
-                            className="text-[10px] font-semibold text-purple-400 hover:text-purple-300 underline cursor-pointer"
-                          >
-                            Evaluate &rarr;
-                          </button>
-                        )}
+                        <p className="text-2xl font-bold font-sora text-white">{activeAssignmentsCount}</p>
+                        <button
+                          type="button"
+                          onClick={() => selectTab('assignments')}
+                          className="text-[10px] font-semibold text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
+                        >
+                          Manage &rarr;
+                        </button>
                       </div>
-                      <p className="text-[11px] text-purple-300 font-medium">
-                        Stage 1 eligible
+                      <p className="text-[11px] text-emerald-300 font-medium">
+                        {completedAssignmentsCount} completed
                       </p>
                     </div>
 
@@ -1154,7 +1368,7 @@ export const AdminDashboard = () => {
                         </div>
                       </div>
                       <span className="text-xs text-slate-400 bg-[#12192e] px-2.5 py-1 rounded-lg border border-[#2b3a67]">
-                        {pendingVerificationsCount + pendingReviewsCount} Total Pending Items
+                        {pendingVerificationsCount + activeAssignmentsCount} Operational Items
                       </span>
                     </div>
 
@@ -1178,7 +1392,7 @@ export const AdminDashboard = () => {
                         </div>
                         <button
                           type="button"
-                          onClick={() => setActiveTab('verifications')}
+                          onClick={() => selectTab('verifications')}
                           className="mt-4 w-full py-2 px-3 rounded-lg text-xs font-semibold bg-[#15203d] text-indigo-300 hover:text-white hover:bg-indigo-900/40 border border-[#2b3a67] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           <span>Open Certifications Queue</span>
@@ -1205,7 +1419,7 @@ export const AdminDashboard = () => {
                         </div>
                         <button
                           type="button"
-                          onClick={() => setActiveTab('verifications')}
+                          onClick={() => selectTab('verifications')}
                           className="mt-4 w-full py-2 px-3 rounded-lg text-xs font-semibold bg-[#15203d] text-indigo-300 hover:text-white hover:bg-indigo-900/40 border border-[#2b3a67] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           <span>Open Experience Queue</span>
@@ -1213,29 +1427,29 @@ export const AdminDashboard = () => {
                         </button>
                       </div>
 
-                      {/* Queue Card 3: Candidate Applications */}
+                      {/* Queue Card 3: Active Task Assignments */}
                       <div className="bg-[#0e162e] rounded-xl p-4 border border-[#202e52] flex flex-col justify-between">
                         <div>
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-200">Candidate Reviews</span>
+                            <span className="text-xs font-bold text-slate-200">Active Assignments</span>
                             <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                              pendingReviewsCount > 0 
-                                ? 'bg-purple-950/70 text-purple-300 border border-purple-500/40' 
-                                : 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/40'
+                              activeAssignmentsCount > 0 
+                                ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/40' 
+                                : 'bg-slate-900 text-slate-300 border border-slate-700'
                             }`}>
-                              {pendingReviewsCount > 0 ? `${pendingReviewsCount} Under Review` : 'All Evaluated'}
+                              {activeAssignmentsCount} Active
                             </span>
                           </div>
                           <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                            Applicants satisfying Stage 1 mandatory criteria awaiting final assignment decisions.
+                            Confirmed agents currently delivering assigned tasks. Complete &amp; rate work or cancel slots here.
                           </p>
                         </div>
                         <button
                           type="button"
-                          onClick={() => setActiveTab('reviews')}
+                          onClick={() => selectTab('assignments')}
                           className="mt-4 w-full py-2 px-3 rounded-lg text-xs font-semibold bg-[#15203d] text-indigo-300 hover:text-white hover:bg-indigo-900/40 border border-[#2b3a67] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <span>Evaluate Candidate Pool</span>
+                          <span>Open Assignments</span>
                           <ArrowRight className="w-3.5 h-3.5" />
                         </button>
                       </div>
@@ -1357,7 +1571,7 @@ export const AdminDashboard = () => {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setActiveTab('verifications')}
+                          onClick={() => selectTab('verifications')}
                           className="text-xs font-semibold text-amber-400 hover:text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
                         >
                           Verifications ({pendingVerificationsCount}) &rarr;
@@ -1365,10 +1579,10 @@ export const AdminDashboard = () => {
                         <span className="text-slate-600">&bull;</span>
                         <button
                           type="button"
-                          onClick={() => setActiveTab('reviews')}
-                          className="text-xs font-semibold text-purple-400 hover:text-purple-300 hover:underline flex items-center gap-1 cursor-pointer"
+                          onClick={() => selectTab('assignments')}
+                          className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline flex items-center gap-1 cursor-pointer"
                         >
-                          Reviews ({pendingReviewsCount}) &rarr;
+                          Assignments ({activeAssignmentsCount}) &rarr;
                         </button>
                       </div>
                     </div>
@@ -1397,7 +1611,7 @@ export const AdminDashboard = () => {
                                   </div>
                                   <button
                                     type="button"
-                                    onClick={() => setActiveTab('verifications')}
+                                    onClick={() => selectTab('verifications')}
                                     className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 underline cursor-pointer"
                                   >
                                     Review &rarr;
@@ -1412,7 +1626,7 @@ export const AdminDashboard = () => {
                                   </div>
                                   <button
                                     type="button"
-                                    onClick={() => setActiveTab('verifications')}
+                                    onClick={() => selectTab('verifications')}
                                     className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 underline cursor-pointer"
                                   >
                                     Review &rarr;
@@ -1431,7 +1645,7 @@ export const AdminDashboard = () => {
                         {pendingVerificationsCount > 0 && (
                           <button
                             type="button"
-                            onClick={() => setActiveTab('verifications')}
+                            onClick={() => selectTab('verifications')}
                             className="mt-3 w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 border border-amber-500/30 transition-colors cursor-pointer"
                           >
                             Open Verifications Queue &rarr;
@@ -1439,54 +1653,54 @@ export const AdminDashboard = () => {
                         )}
                       </div>
 
-                      {/* Sub-Queue 2: Pending Eligibility Evaluations */}
+                      {/* Sub-Queue 2: Active Task Assignments */}
                       <div className="p-4 rounded-xl bg-[#0e1528] border border-[#1b2542] flex flex-col justify-between">
                         <div>
                           <div className="flex items-center justify-between mb-3">
                             <span className="text-xs font-bold text-slate-200 flex items-center gap-2">
-                              <ShieldCheck className="w-4 h-4 text-purple-400" />
-                              Pending Task Eligibility Reviews
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                              Active Task Assignments
                             </span>
-                            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-purple-950/70 text-purple-300 border border-purple-500/40">
-                              {pendingReviewsCount}
+                            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-950/70 text-emerald-300 border border-emerald-500/40">
+                              {activeAssignmentsCount}
                             </span>
                           </div>
 
-                          {pendingReviewsCount > 0 ? (
+                          {activeAssignmentsCount > 0 ? (
                             <div className="space-y-2 text-xs">
-                              {reviewsList?.filter((r) => r.review_status === 'PENDING').slice(0, 4).map((r) => (
-                                <div key={r.evaluation_id} className="p-2.5 rounded-lg bg-[#080d1a] border border-[#1b2542] flex items-center justify-between">
-                                  <div>
-                                    <span className="font-semibold text-white">{r.agent_name}</span>
-                                    <span className="block text-[11px] text-slate-400">{r.task_title} &bull; Score: {r.assessment_score ? `${r.assessment_score}%` : 'N/A'}</span>
+                              {activeAssignmentsList.slice(0, 4).map((asg) => (
+                                <div key={asg.assignment_id} className="p-2.5 rounded-lg bg-[#080d1a] border border-[#1b2542] flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <span className="font-semibold text-white truncate block">{asg.agent_name}</span>
+                                    <span className="block text-[11px] text-slate-400 truncate">
+                                      {asg.task_name} &bull; {asg.assignment_reference}
+                                    </span>
                                   </div>
                                   <button
                                     type="button"
-                                    onClick={() => setActiveTab('reviews')}
-                                    className="text-[11px] font-semibold text-purple-400 hover:text-purple-300 underline cursor-pointer"
+                                    onClick={() => selectTab('assignments')}
+                                    className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 underline cursor-pointer shrink-0"
                                   >
-                                    Evaluate &rarr;
+                                    Manage &rarr;
                                   </button>
                                 </div>
                               ))}
                             </div>
                           ) : (
                             <div className="py-6 text-center">
-                              <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto mb-1.5" />
-                              <p className="text-xs text-slate-400">All candidate eligibility reviews have been processed.</p>
+                              <CheckCircle2 className="w-6 h-6 text-slate-500 mx-auto mb-1.5" />
+                              <p className="text-xs text-slate-400">No active assignments currently in progress.</p>
                             </div>
                           )}
                         </div>
 
-                        {pendingReviewsCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('reviews')}
-                            className="mt-3 w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-purple-500/10 text-purple-300 hover:bg-purple-500/20 border border-purple-500/30 transition-colors cursor-pointer"
-                          >
-                            Open Eligibility Reviews Queue &rarr;
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => selectTab('assignments')}
+                          className="mt-3 w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors cursor-pointer"
+                        >
+                          Open Assignments Tab &rarr;
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1550,10 +1764,10 @@ export const AdminDashboard = () => {
                         onChange={(e) => setAgentCompFilter(e.target.value)}
                         className="h-10 px-3 rounded-xl border border-[#1e2a4a] text-xs font-medium text-slate-300 bg-[#0d1428] focus:outline-none focus:border-indigo-500 cursor-pointer"
                       >
-                        <option value="ALL">All Competencies</option>
-                        <option value="ELIGIBLE">Eligible / Advanced</option>
-                        <option value="NOT_ELIGIBLE">Not Eligible / Basic</option>
-                        <option value="UNASSESSED">Unassessed</option>
+                        <option value="ALL">All Workload</option>
+                        <option value="AVAILABLE">Available (0 active)</option>
+                        <option value="ASSIGNED">Currently Assigned</option>
+                        <option value="HAS_PAST_TASKS">Has Past Tasks</option>
                       </select>
 
                       <select
@@ -1593,11 +1807,11 @@ export const AdminDashboard = () => {
                           <thead>
                             <tr className="bg-[#0d1428] border-b border-[#1b2542] text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                               <th className="py-3 px-4 font-semibold">Candidate Agent</th>
-                              <th className="py-3 px-4 font-semibold">Contact &amp; Education</th>
+                              <th className="py-3 px-4 font-semibold">Contact &amp; Location</th>
                               <th className="py-3 px-4 font-semibold">Verified Credentials</th>
-                              <th className="py-3 px-4 font-semibold">Status &amp; Availability</th>
-                              <th className="py-3 px-4 font-semibold">Latest Assessment</th>
-                              <th className="py-3 px-4 font-semibold">Competency Fit</th>
+                              <th className="py-3 px-4 font-semibold">Topic Assessments</th>
+                              <th className="py-3 px-4 font-semibold">Past Tasks &amp; Rating</th>
+                              <th className="py-3 px-4 font-semibold">Status</th>
                               <th className="py-3 px-4 font-semibold text-right">Action</th>
                             </tr>
                           </thead>
@@ -1608,6 +1822,9 @@ export const AdminDashboard = () => {
                                 : 'AG';
                               const verifiedCerts = ag.verified_certifications_count || 0;
                               const verifiedExps = ag.verified_experiences_count || 0;
+                              const passedTopics = Number(ag.passed_topics_count || 0);
+                              const pastTasksCount = Number(ag.past_tasks_count || 0);
+                              const activeCount = Number(ag.active_assignments_count || 0);
 
                               return (
                                 <tr key={ag.agent_id} className="hover:bg-[#121a30] transition-colors">
@@ -1624,11 +1841,11 @@ export const AdminDashboard = () => {
                                     </div>
                                   </td>
 
-                                  {/* Contact & Education */}
+                                  {/* Contact & Location */}
                                   <td className="py-3.5 px-4">
                                     <p className="text-xs text-slate-200">{ag.phone || 'No phone recorded'}</p>
-                                    <p className="text-[11px] text-slate-400 truncate max-w-[200px] mt-0.5" title={ag.education}>
-                                      {ag.education || 'Self-declared background'}
+                                    <p className="text-[11px] text-slate-400 truncate max-w-[200px] mt-0.5" title={ag.location || ag.education}>
+                                      {ag.location || ag.education || 'Location not specified'}
                                     </p>
                                   </td>
 
@@ -1643,69 +1860,49 @@ export const AdminDashboard = () => {
                                       </span>
                                     </div>
                                     <p className="text-[10px] text-slate-400 mt-1">
-                                      {ag.experience_months || 0} months tenure
+                                      {ag.experience_months || 0} months verified
                                     </p>
                                   </td>
 
-                                  {/* Status & Availability */}
+                                  {/* Topic Assessments */}
                                   <td className="py-3.5 px-4">
-                                    <div className="space-y-1">
-                                      <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                        ag.status === 'ACTIVE'
-                                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
-                                          : 'bg-slate-900/60 text-slate-400 border-slate-700/50'
-                                      }`}>
-                                        {ag.status || 'ACTIVE'}
+                                    {passedTopics > 0 ? (
+                                      <span className="text-xs font-semibold text-white">
+                                        {passedTopics} passed
                                       </span>
-                                      <span className="block text-[10px] text-slate-400">
-                                        {ag.availability_status || 'AVAILABLE'}
-                                      </span>
-                                    </div>
-                                  </td>
-
-                                  {/* Latest Assessment */}
-                                  <td className="py-3.5 px-4">
-                                    {ag.assessment_score != null ? (
-                                      <div>
-                                        <div className="flex items-center gap-1.5">
-                                          <span className="font-semibold text-white">{ag.assessment_score}%</span>
-                                          {ag.assessment_score >= 70 ? (
-                                            <span className="text-[9px] font-semibold text-emerald-400 bg-emerald-950/70 px-1.5 py-0.2 rounded border border-emerald-500/30">
-                                              Passed
-                                            </span>
-                                          ) : (
-                                            <span className="text-[9px] font-semibold text-rose-400 bg-rose-950/70 px-1.5 py-0.2 rounded border border-rose-500/30">
-                                              Failed
-                                            </span>
-                                          )}
-                                        </div>
-                                        <span className="text-[10px] text-slate-400 block mt-0.5">
-                                          Attempt #{ag.attempt_number} ({ag.total_attempts} total)
-                                        </span>
-                                      </div>
                                     ) : (
-                                      <span className="text-[11px] text-slate-500 italic">Unassessed</span>
+                                      <span className="text-[11px] text-slate-500">None yet</span>
                                     )}
                                   </td>
 
-                                  {/* Competency Classification */}
+                                  {/* Past Tasks & Rating */}
                                   <td className="py-3.5 px-4">
-                                    {ag.predicted_competency ? (
+                                    {pastTasksCount > 0 ? (
                                       <div className="space-y-0.5">
-                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getCompetencyBadgeStyle(ag.predicted_competency)}`}>
-                                          {ag.predicted_competency}
+                                        <span className="text-xs font-semibold text-white">
+                                          {pastTasksCount} completed
+                                          {ag.average_rating != null ? ` \u00b7 \u2605 ${Number(ag.average_rating).toFixed(1)}` : ''}
                                         </span>
-                                        {ag.confidence_percent && (
-                                          <p className="text-[10px] text-slate-400 font-mono mt-0.5">
-                                            {ag.confidence_percent}% confidence
-                                          </p>
-                                        )}
                                       </div>
                                     ) : (
-                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-900/60 text-slate-400 border border-slate-700/50">
-                                        Pending Assessment
+                                      <span className="text-[11px] text-slate-500">None yet</span>
+                                    )}
+                                    {activeCount > 0 && (
+                                      <span className="block text-[10px] text-emerald-400 mt-0.5">
+                                        {activeCount} active task{activeCount === 1 ? '' : 's'}
                                       </span>
                                     )}
+                                  </td>
+
+                                  {/* Status */}
+                                  <td className="py-3.5 px-4">
+                                    <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                      ag.status === 'ACTIVE'
+                                        ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
+                                        : 'bg-slate-900/60 text-slate-400 border-slate-700/50'
+                                    }`}>
+                                      {ag.status || 'ACTIVE'}
+                                    </span>
                                   </td>
 
                                   {/* Action */}
@@ -1874,9 +2071,16 @@ export const AdminDashboard = () => {
                           <div>
                             <div className="flex items-start justify-between gap-3">
                               <div>
-                                <span className="inline-block text-[10px] font-semibold text-indigo-400 uppercase tracking-wider mb-1">
-                                  {t.category_name || 'General Category'}
-                                </span>
+                                <div className="flex items-center gap-2 flex-wrap mb-1">
+                                  <span className="inline-block text-[10px] font-semibold text-indigo-400 uppercase tracking-wider">
+                                    {t.category_name || 'General Category'}
+                                  </span>
+                                  {t.employer_name && (
+                                    <span className="inline-block text-[10px] font-medium text-slate-400">
+                                      &bull; {t.employer_name}
+                                    </span>
+                                  )}
+                                </div>
                                 <h3 className="text-base font-bold font-sora text-white leading-snug">
                                   {t.task_name}
                                 </h3>
@@ -1904,15 +2108,19 @@ export const AdminDashboard = () => {
                             {/* Compensation, Work Arrangement & Duration */}
                             <div className="flex flex-wrap items-center gap-2 mt-3">
                               <span className="px-2.5 py-1 rounded-lg bg-emerald-950/70 text-emerald-300 text-[11px] font-semibold border border-emerald-500/30">
-                                {t.payment_type === 'Hourly' ? (
-                                  t.hourly_rate_min != null
-                                    ? `${t.currency || 'KES'} ${Number(t.hourly_rate_min).toLocaleString()}${t.hourly_rate_max ? `–${Number(t.hourly_rate_max).toLocaleString()}` : ''} / hour`
-                                    : 'Hourly'
-                                ) : (
-                                  t.fixed_budget != null
-                                    ? `${t.currency || 'KES'} ${Number(t.fixed_budget).toLocaleString()} total budget`
-                                    : 'Fixed Budget'
-                                )}
+                                {t.payout
+                                  ? t.payout
+                                  : t.payment_type === 'Hourly'
+                                    ? (t.hourly_rate_min != null
+                                        ? `${t.currency || 'KES'} ${Number(t.hourly_rate_min).toLocaleString()}${t.hourly_rate_max ? `–${Number(t.hourly_rate_max).toLocaleString()}` : ''} / hour`
+                                        : 'Hourly')
+                                    : t.payment_type === 'Fixed Budget'
+                                      ? (t.fixed_budget != null
+                                          ? `${t.currency || 'KES'} ${Number(t.fixed_budget).toLocaleString()} total budget`
+                                          : 'Fixed Budget')
+                                      : t.compensation_amount != null
+                                        ? `${t.currency || 'KES'} ${Number(t.compensation_amount).toLocaleString()} (${t.payment_type})`
+                                        : (t.payment_type || 'Compensation TBD')}
                               </span>
 
                               <span className="px-2.5 py-1 rounded-lg bg-[#12192e] text-slate-300 text-[11px] font-medium border border-[#2b3a67]">
@@ -1983,7 +2191,7 @@ export const AdminDashboard = () => {
                                   <span className="text-[10px] text-slate-400 block font-medium">Prerequisite Assessments</span>
                                   <span
                                     className="font-semibold text-white mt-0.5 block truncate text-[11px]"
-                                    title={topicList.map(top => `${top.topic_name} — Required`).join(', ')}
+                                    title={topicList.map(top => `${top.topic_name} (${top.passing_score || 70}%${top.is_mandatory === false || top.is_mandatory === 0 ? ', Optional' : ''})`).join(', ')}
                                   >
                                     {t.exam_required
                                       ? (topicList.length > 0 ? topicList.map(top => top.topic_name).join(', ') : 'Assessment Required')
@@ -2002,7 +2210,7 @@ export const AdminDashboard = () => {
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => openApplicantsModal(t)}
+                                onClick={() => navigate(`/workforce/tasks/${t.task_id}/applicants`)}
                                 className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-[#2942d9] to-[#5a69f0] text-white hover:from-[#354ee0] hover:to-[#6b7aff] shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
                               >
                                 <Users className="w-3.5 h-3.5" />
@@ -2063,169 +2271,15 @@ export const AdminDashboard = () => {
 
 
               {/* ========================================================= */}
-              {/* TAB 5: ELIGIBILITY REVIEWS */}
+              {/* TAB 5: WORKFORCE ASSIGNMENTS */}
               {/* ========================================================= */}
-              {activeTab === 'reviews' && (
-                <div className="space-y-6">
-                  {/* Header Title */}
-                  <div className="bg-[#0b1020] rounded-2xl p-6 sm:p-7 border border-[#1b2542] shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <span className="text-[11px] font-bold text-indigo-400 tracking-wider uppercase block">
-                        HUMAN-IN-THE-LOOP ALLOCATION
-                      </span>
-                      <h1 className="text-2xl sm:text-3xl font-bold font-sora text-white mt-1 tracking-tight">
-                        Eligibility Reviews
-                      </h1>
-                      <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                        Oversee binary gatekeeper predictions (Eligible / Not Eligible) and multi-criteria rule compliance for task eligibility.
-                      </p>
-                    </div>
-                    <div className="text-xs text-slate-300 bg-[#0d1428] px-3.5 py-2 rounded-xl border border-[#1e2a4a] self-start sm:self-auto font-medium">
-                      Showing <strong className="text-white font-mono">{filteredReviews.length}</strong> review records
-                    </div>
-                  </div>
-
-                  {/* Conceptual Distinction Banner */}
-                  <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 text-xs sm:text-sm text-amber-200 flex items-start gap-3 shadow-md">
-                    <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="font-bold text-amber-300 font-sora">
-                        Operational Rule: AI Competency Prediction &ne; Final Task Eligibility
-                      </p>
-                      <p className="text-xs text-amber-200/90 mt-1 leading-relaxed">
-                        The <strong>AI Predicted Competency</strong> reflects general test and experience performance. 
-                        <strong> Task Eligibility</strong> evaluates compliance with mandatory criteria for a specific role (such as minimum required months or required certifications). 
-                        An agent can be Competent in general, yet require Review for roles requiring higher experience.
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Filters */}
-                  <div className="bg-[#0b1020] rounded-2xl p-4 sm:p-5 border border-[#1b2542] shadow-xl flex flex-wrap gap-3 items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <label className="text-xs font-semibold text-slate-400">Review Status:</label>
-                      <select
-                        value={reviewStatusFilter}
-                        onChange={(e) => setReviewStatusFilter(e.target.value)}
-                        className="px-3 py-2 rounded-xl bg-[#0d1428] border border-[#1e2a4a] text-xs font-medium text-slate-300 focus:outline-none focus:border-indigo-500 transition-all cursor-pointer"
-                      >
-                        <option value="ALL">All Review Statuses</option>
-                        <option value="PENDING">Pending Action</option>
-                        <option value="APPROVED">Approved</option>
-                        <option value="REJECTED">Rejected</option>
-                        <option value="NOT_REQUIRED">Not Required</option>
-                      </select>
-                    </div>
-
-                    <div className="flex items-center gap-3">
-                      <label className="text-xs font-semibold text-slate-400">Eligibility Status:</label>
-                      <select
-                        value={reviewEligibilityFilter}
-                        onChange={(e) => setReviewEligibilityFilter(e.target.value)}
-                        className="px-3 py-2 rounded-xl bg-[#0d1428] border border-[#1e2a4a] text-xs font-medium text-slate-300 focus:outline-none focus:border-indigo-500 transition-all cursor-pointer"
-                      >
-                        <option value="ALL">All Eligibility Outcomes</option>
-                        <option value="ELIGIBLE">Eligible</option>
-                        <option value="PENDING_REVIEW">Pending Review</option>
-                        <option value="NOT_ELIGIBLE">Not Eligible</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Reviews Table / Honest Empty State */}
-                  <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] shadow-xl overflow-hidden">
-                    {filteredReviews.length > 0 ? (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs sm:text-sm">
-                          <thead>
-                            <tr className="bg-[#080d1a] border-b border-[#1b2542] text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                              <th className="py-3.5 px-4 font-semibold">Evaluation ID</th>
-                              <th className="py-3.5 px-4 font-semibold">Candidate</th>
-                              <th className="py-3.5 px-4 font-semibold">Target Task</th>
-                              <th className="py-3.5 px-4 font-semibold">AI Prediction</th>
-                              <th className="py-3.5 px-4 font-semibold">Eligibility Status</th>
-                              <th className="py-3.5 px-4 font-semibold">Review Status</th>
-                              <th className="py-3.5 px-4 font-semibold">Evaluated Date</th>
-                              <th className="py-3.5 px-4 font-semibold text-right">Action</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#1b2542]/60 text-slate-300">
-                            {filteredReviews.map((rev) => {
-                              const candidateInitials = rev.agent_name
-                                ? rev.agent_name.split(' ').filter(Boolean).map(n => n[0]).join('').substring(0, 2).toUpperCase()
-                                : 'AG';
-
-                              return (
-                                <tr key={rev.evaluation_id} className="hover:bg-[#121a36]/40 transition-colors">
-                                  <td className="py-3.5 px-4 font-mono text-xs text-slate-500">
-                                    #{rev.evaluation_id}
-                                  </td>
-                                  <td className="py-3.5 px-4">
-                                    <div className="flex items-center gap-2.5">
-                                      <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-purple-600 text-white font-bold text-[10px] flex items-center justify-center shrink-0">
-                                        {candidateInitials}
-                                      </div>
-                                      <div>
-                                        <p className="font-semibold text-white leading-tight">{rev.agent_name}</p>
-                                        <p className="text-xs text-slate-400 font-normal">{rev.agent_email}</p>
-                                      </div>
-                                    </div>
-                                  </td>
-                                  <td className="py-3.5 px-4">
-                                    <p className="font-semibold text-white">{rev.task_name}</p>
-                                    <span className="text-[10px] text-slate-500 font-mono">Task #{rev.task_id}</span>
-                                  </td>
-                                  <td className="py-3.5 px-4">
-                                    <span className={`px-2 py-0.5 rounded-full text-xs font-semibold border ${getCompetencyBadgeStyle(rev.predicted_competency)}`}>
-                                      {rev.predicted_competency || '—'}
-                                    </span>
-                                  </td>
-                                  <td className="py-3.5 px-4">
-                                    <span className={`px-2 py-0.5 rounded-full text-xs font-semibold border ${
-                                      rev.eligibility_status === 'ELIGIBLE' 
-                                        ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/40'
-                                        : rev.eligibility_status === 'PENDING_REVIEW'
-                                        ? 'bg-amber-950/60 text-amber-300 border-amber-500/40'
-                                        : 'bg-rose-950/60 text-rose-400 border-rose-500/40'
-                                    }`}>
-                                      {rev.eligibility_status}
-                                    </span>
-                                  </td>
-                                  <td className="py-3.5 px-4">
-                                    <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${getReviewStatusBadgeStyle(rev.review_status)}`}>
-                                      {rev.review_status}
-                                    </span>
-                                  </td>
-                                  <td className="py-3.5 px-4 text-xs text-slate-400">
-                                    {rev.evaluated_at ? new Date(rev.evaluated_at).toLocaleString() : '—'}
-                                  </td>
-                                  <td className="py-3.5 px-4 text-right">
-                                    <button
-                                      type="button"
-                                      onClick={() => openReviewDetailModal(rev)}
-                                      className="px-3 py-1.5 rounded-xl bg-[#151f38] hover:bg-[#1c294d] text-indigo-300 hover:text-white border border-[#23315c] text-xs font-semibold cursor-pointer transition-all"
-                                    >
-                                      Inspect Review
-                                    </button>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div className="p-12 text-center">
-                        <ShieldCheck className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                        <p className="text-base font-bold font-sora text-white">No eligibility reviews recorded</p>
-                        <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-md mx-auto">
-                          There are currently no eligibility review records in the database. 
-                          Reviews are generated when agents submit assessments against tasks where rules require human verification.
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                </div>
+              {activeTab === 'assignments' && (
+                <AssignmentsTablePanel
+                  assignments={assignmentsList}
+                  onCompleteAssignment={handleCompleteAssignmentFromPanel}
+                  onCancelAssignment={handleCancelAssignmentFromPanel}
+                  onOpenTaskApplicants={(tid) => navigate(`/workforce/tasks/${tid}/applicants`)}
+                />
               )}
 
               {/* ========================================================= */}
@@ -2268,6 +2322,14 @@ export const AdminDashboard = () => {
                         <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[#151f38] text-slate-300 border border-[#26355d]">
                           {verificationsData.certifications?.length || 0}
                         </span>
+                        {(verificationsData.certifications || []).filter((c) => c.is_duplicate_document).length > 0 && (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-rose-950/70 text-rose-300 border border-rose-500/40">
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>
+                              {(verificationsData.certifications || []).filter((c) => c.is_duplicate_document).length} Duplicate Alert(s)
+                            </span>
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -2287,7 +2349,14 @@ export const AdminDashboard = () => {
                           </thead>
                           <tbody className="divide-y divide-[#1b2542]/60 text-slate-300">
                             {verificationsData.certifications.map((c) => (
-                              <tr key={c.agent_cert_id} className="hover:bg-[#121a36]/40 transition-colors">
+                              <tr
+                                key={c.agent_cert_id}
+                                className={`transition-colors ${
+                                  c.is_duplicate_document
+                                    ? 'bg-rose-950/20 hover:bg-rose-950/30'
+                                    : 'hover:bg-[#121a36]/40'
+                                }`}
+                              >
                                 <td className="py-3.5 px-4">
                                   <p className="font-semibold font-sora text-white leading-tight">{c.agent_name}</p>
                                   <p className="text-xs text-slate-400 font-normal">{c.agent_email}</p>
@@ -2336,6 +2405,26 @@ export const AdminDashboard = () => {
                                   </div>
                                   {c.has_document && c.document_original_name && (
                                     <p className="text-[10px] text-slate-400 truncate max-w-[200px]">{c.document_original_name}</p>
+                                  )}
+                                  {c.is_duplicate_document && (
+                                    <div className="mt-1.5 p-2 rounded-lg bg-rose-950/60 border border-rose-500/40 text-[10px] text-rose-200 space-y-0.5 max-w-[240px]">
+                                      <div className="flex items-center gap-1 font-bold text-rose-300">
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        <span>Duplicate Document Detected</span>
+                                      </div>
+                                      <p>
+                                        Matches {c.duplicate_match_count} submission(s) by{' '}
+                                        {(c.duplicate_matches || [])
+                                          .slice(0, 2)
+                                          .map((m) => `${m.agent_name} (${m.certificate_number})`)
+                                          .join(', ')}
+                                      </p>
+                                      {c.document_sha256_short && (
+                                        <p className="font-mono text-[9px] text-rose-300/80">
+                                          SHA-256: {c.document_sha256_short}&hellip;
+                                        </p>
+                                      )}
+                                    </div>
                                   )}
                                 </td>
                                 <td className="py-3.5 px-4 text-xs text-slate-300">
@@ -2652,405 +2741,18 @@ export const AdminDashboard = () => {
       {/* ================================================================= */}
       {/* MODAL: INSPECT AGENT PROFILE & VERIFICATION DOSSIER */}
       {/* ================================================================= */}
-      {isAgentModalOpen && selectedAgent && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
-          <div
-            className="w-full max-w-3xl max-h-[90vh] bg-[#0b1020] rounded-2xl shadow-2xl border border-[#202e52] flex flex-col overflow-hidden transition-all text-[#e8ebf7]"
-            role="dialog"
-            aria-modal="true"
-          >
-            {/* Header */}
-            <div className="p-5 sm:p-6 border-b border-[#1b2542] flex items-center justify-between bg-[#0d1428]">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-md">
-                  {selectedAgent.full_name
-                    ? selectedAgent.full_name.split(' ').filter(Boolean).map(n => n[0]).join('').substring(0, 2).toUpperCase()
-                    : 'AG'}
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-base font-bold font-sora text-white">{selectedAgent.full_name}</h3>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                      selectedAgent.status === 'ACTIVE'
-                        ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                        : 'bg-slate-900/70 text-slate-400 border-slate-700/50'
-                    }`}>
-                      {selectedAgent.status || 'ACTIVE'}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400">{selectedAgent.email} &bull; Agent ID: #{selectedAgent.agent_id}</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsAgentModalOpen(false);
-                  setSelectedAgent(null);
-                  setSelectedAgentProfile(null);
-                }}
-                className="text-slate-400 hover:text-white p-2 rounded-xl hover:bg-[#151f38] transition-colors cursor-pointer"
-                aria-label="Close dialog"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Modal Tabs Bar */}
-            <div className="px-6 pt-2 border-b border-[#1b2542] flex items-center gap-2 bg-[#0d1428]/60 text-xs overflow-x-auto">
-              {[
-                { id: 'overview', label: 'Overview & Contact' },
-                { 
-                  id: 'experience', 
-                  label: 'Verified Experience', 
-                  count: selectedAgentProfile?.verified_experience?.verified_entries_count ?? selectedAgent?.verified_experiences_count ?? 0 
-                },
-                { 
-                  id: 'certifications', 
-                  label: 'Certifications', 
-                  count: selectedAgentProfile?.verified_certifications?.verified_entries_count ?? selectedAgent?.verified_certifications_count ?? 0 
-                },
-                { id: 'assessments', label: 'Assessments & ML Fit' }
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setAgentModalTab(tab.id)}
-                  className={`pb-2.5 pt-1.5 px-3 font-semibold transition-all cursor-pointer border-b-2 flex items-center gap-1.5 whitespace-nowrap ${
-                    agentModalTab === tab.id
-                      ? 'border-indigo-500 text-indigo-400'
-                      : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  {tab.count !== undefined && (
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-[#15203d] text-slate-300 border border-[#2b3a67]">
-                      {tab.count}
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-
-            {/* Modal Body */}
-            <div className="p-6 overflow-y-auto space-y-5 text-xs text-slate-300 flex-1">
-              {isLoadingAgentProfile ? (
-                <div className="py-12 text-center">
-                  <div className="w-7 h-7 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-2.5" />
-                  <p className="text-xs text-slate-400">Loading agent dossier and credential records...</p>
-                </div>
-              ) : (
-                <>
-                  {/* TAB 1: OVERVIEW & CONTACT */}
-                  {agentModalTab === 'overview' && (
-                    <div className="space-y-4">
-                      {/* 4 Quick Metrics */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div className="p-3 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                          <span className="text-[10px] text-slate-400 block uppercase font-bold">Status</span>
-                          <span className="font-semibold text-white mt-0.5 block">{selectedAgent.status || 'ACTIVE'}</span>
-                        </div>
-                        <div className="p-3 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                          <span className="text-[10px] text-slate-400 block uppercase font-bold">Availability</span>
-                          <span className="font-semibold text-white mt-0.5 block">{selectedAgent.availability_status || 'AVAILABLE'}</span>
-                        </div>
-                        <div className="p-3 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                          <span className="text-[10px] text-slate-400 block uppercase font-bold">Tenure Months</span>
-                          <span className="font-semibold text-white mt-0.5 block">{selectedAgent.experience_months || 0} months</span>
-                        </div>
-                        <div className="p-3 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                          <span className="text-[10px] text-slate-400 block uppercase font-bold">Assessments</span>
-                          <span className="font-semibold text-white mt-0.5 block">{selectedAgent.total_attempts || 0} total</span>
-                        </div>
-                      </div>
-
-                      {/* Contact & Location Details */}
-                      <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-3">
-                        <h4 className="text-xs font-bold font-sora text-white uppercase tracking-wider">Contact Information</h4>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                          <div>
-                            <span className="text-[10px] text-slate-400 block font-semibold">Email Address</span>
-                            <span className="text-xs text-white">{selectedAgent.email}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-slate-400 block font-semibold">Phone Number</span>
-                            <span className="text-xs text-white">{selectedAgentProfile?.phone || selectedAgent.phone || 'None recorded'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-slate-400 block font-semibold">Location</span>
-                            <span className="text-xs text-white">{selectedAgentProfile?.location || 'Not specified'}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Bio & Professional Summary */}
-                      <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542]">
-                        <h4 className="text-xs font-bold font-sora text-white uppercase tracking-wider mb-1.5">Professional Background</h4>
-                        <p className="text-xs text-slate-300 leading-relaxed">
-                          {selectedAgentProfile?.bio || selectedAgent.education || 'No detailed background provided.'}
-                        </p>
-                      </div>
-
-                      {/* Specialisations & Self-Declared Skills */}
-                      <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <h4 className="text-xs font-bold font-sora text-white uppercase tracking-wider">
-                            Specialisations &amp; Declared Skills
-                          </h4>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/50 text-amber-300 border border-amber-500/30 font-semibold">
-                            Self-Declared (Separate from Assessed Competencies)
-                          </span>
-                        </div>
-                        {selectedAgentProfile?.specialisations?.length > 0 && (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-[11px] text-slate-400">Specialisations:</span>
-                            {selectedAgentProfile.specialisations.map((cat) => (
-                              <span key={cat.category_id} className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">
-                                {cat.category_name}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {selectedAgentProfile?.declared_skills?.length > 0 ? (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {selectedAgentProfile.declared_skills.map((sk) => (
-                              <span key={sk.skill_id} className="px-2 py-0.5 rounded-md text-[11px] bg-[#131d3b] text-slate-200 border border-[#24335c]">
-                                {sk.skill_name} <span className="text-slate-400">({sk.proficiency_level})</span>
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-[11px] text-slate-500">No skills declared on agent profile.</p>
-                        )}
-                      </div>
-
-                      {/* Profile Readiness & Governance */}
-                      {selectedAgentProfile?.readiness && (
-                        <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/30">
-                          <div className="flex items-center justify-between mb-2">
-                            <span className="text-xs font-bold text-indigo-300">Profile Readiness Score</span>
-                            <span className="text-xs font-bold text-white">{selectedAgentProfile.readiness.readiness_percentage}% Complete</span>
-                          </div>
-                          <div className="w-full h-2 rounded-full bg-[#12192e] overflow-hidden">
-                            <div 
-                              className="bg-indigo-500 h-full transition-all duration-500"
-                              style={{ width: `${selectedAgentProfile.readiness.readiness_percentage}%` }}
-                            />
-                          </div>
-                          <div className="grid grid-cols-3 gap-2 mt-3 text-[11px]">
-                            <div className="flex items-center gap-1.5">
-                              <span className={`w-1.5 h-1.5 rounded-full ${selectedAgentProfile.readiness.checks?.personal_info ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                              <span className="text-slate-400">Personal Info</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <span className={`w-1.5 h-1.5 rounded-full ${selectedAgentProfile.readiness.checks?.experience ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                              <span className="text-slate-400">Experience</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <span className={`w-1.5 h-1.5 rounded-full ${selectedAgentProfile.readiness.checks?.certifications ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                              <span className="text-slate-400">Certifications</span>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* TAB 2: VERIFIED EXPERIENCE */}
-                  {agentModalTab === 'experience' && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between pb-2">
-                        <span className="text-xs font-bold text-white uppercase tracking-wider">
-                          Work Experience Records ({selectedAgentProfile?.verified_experience?.verified_entries?.length || 0})
-                        </span>
-                        <span className="text-[11px] text-slate-400">
-                          Total Verified: {selectedAgentProfile?.verified_experience?.total_verified_months || 0} months
-                        </span>
-                      </div>
-
-                      {selectedAgentProfile?.verified_experience?.verified_entries?.length > 0 ? (
-                        <div className="space-y-3">
-                          {selectedAgentProfile.verified_experience.verified_entries.map((exp, idx) => (
-                            <div key={exp.experience_id || idx} className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-2">
-                              <div className="flex items-start justify-between">
-                                <div>
-                                  <h4 className="text-sm font-bold text-white">{exp.job_title}</h4>
-                                  <p className="text-xs text-indigo-400 font-medium">{exp.company} &bull; {exp.work_category}</p>
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                  exp.verification_status === 'VERIFIED'
-                                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                                    : 'bg-amber-950/70 text-amber-300 border-amber-500/40'
-                                }`}>
-                                  {exp.verification_status}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-slate-400">
-                                {exp.start_date} &rarr; {exp.is_current ? 'Present' : exp.end_date}
-                              </p>
-                              {exp.description && (
-                                <p className="text-xs text-slate-300 leading-relaxed pt-1">
-                                  {exp.description}
-                                </p>
-                              )}
-                              {exp.supervisor_name && (
-                                <div className="pt-2 border-t border-[#1b2542] text-[11px] text-slate-400 flex items-center gap-3">
-                                  <span>Supervisor: <strong className="text-slate-300">{exp.supervisor_name}</strong></span>
-                                  {exp.supervisor_email && <span>({exp.supervisor_email})</span>}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="py-10 text-center bg-[#0d1428] rounded-xl border border-[#1b2542]">
-                          <Briefcase className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                          <p className="text-xs font-semibold text-slate-300">No work experience records logged</p>
-                          <p className="text-[11px] text-slate-500 mt-0.5">Candidate has not yet submitted employment tenure entries.</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* TAB 3: CERTIFICATIONS */}
-                  {agentModalTab === 'certifications' && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between pb-2">
-                        <span className="text-xs font-bold text-white uppercase tracking-wider">
-                          Professional Certifications ({selectedAgentProfile?.verified_certifications?.verified_entries?.length || 0})
-                        </span>
-                      </div>
-
-                      {selectedAgentProfile?.verified_certifications?.verified_entries?.length > 0 ? (
-                        <div className="space-y-3">
-                          {selectedAgentProfile.verified_certifications.verified_entries.map((cert, idx) => (
-                            <div key={cert.agent_certification_id || idx} className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-2">
-                              <div className="flex items-start justify-between">
-                                <div>
-                                  <h4 className="text-sm font-bold text-white">{cert.certification_name || 'Certification'}</h4>
-                                  <p className="text-xs text-indigo-400 font-medium">{cert.issuing_organization || 'Issuing Authority'}</p>
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                  cert.status === 'VERIFIED'
-                                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                                    : 'bg-amber-950/70 text-amber-300 border-amber-500/40'
-                                }`}>
-                                  {cert.status}
-                                </span>
-                              </div>
-                              <div className="text-[11px] text-slate-400 grid grid-cols-2 gap-2">
-                                <span>Certificate #: <strong className="text-slate-300">{cert.certificate_number}</strong></span>
-                                <span>Issued: {cert.issue_date}</span>
-                              </div>
-                              {cert.credential_url && (
-                                <div className="pt-2 border-t border-[#1b2542]">
-                                  <a 
-                                    href={cert.credential_url} 
-                                    target="_blank" 
-                                    rel="noreferrer"
-                                    className="text-indigo-400 hover:text-indigo-300 text-xs inline-flex items-center gap-1"
-                                  >
-                                    <span>Verify Credential Link</span>
-                                    <ExternalLink className="w-3 h-3" />
-                                  </a>
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="py-10 text-center bg-[#0d1428] rounded-xl border border-[#1b2542]">
-                          <Award className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                          <p className="text-xs font-semibold text-slate-300">No certifications recorded</p>
-                          <p className="text-[11px] text-slate-500 mt-0.5">Candidate has not yet submitted verified certifications.</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* TAB 4: ASSESSMENTS & ML FIT */}
-                  {agentModalTab === 'assessments' && (
-                    <div className="space-y-4">
-                      {/* Overall Assessment Score & Competency */}
-                      <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] flex items-center justify-between">
-                        <div>
-                          <span className="text-[10px] text-slate-400 uppercase font-bold">Competency Classification</span>
-                          <div className="mt-1 flex items-center gap-2">
-                            <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold border ${getCompetencyBadgeStyle(selectedAgent.predicted_competency)}`}>
-                              {selectedAgent.predicted_competency || 'Unassessed'}
-                            </span>
-                            {selectedAgent.confidence_percent && (
-                              <span className="text-xs text-slate-400 font-mono">
-                                ({selectedAgent.confidence_percent}% confidence)
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="text-right">
-                          <span className="text-[10px] text-slate-400 uppercase font-bold">Latest Score</span>
-                          <p className="text-xl font-bold font-sora text-white">
-                            {selectedAgent.assessment_score != null ? `${selectedAgent.assessment_score}%` : 'N/A'}
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Sub-skill Breakdown */}
-                      {selectedAgentProfile?.assessment_summary?.scores && (
-                        <div className="p-4 rounded-xl bg-[#0d1428] border border-[#1b2542] space-y-3">
-                          <h4 className="text-xs font-bold font-sora text-white uppercase tracking-wider">Sub-Competency Breakdown</h4>
-                          <div className="grid grid-cols-2 gap-3 text-xs">
-                            <div className="p-2.5 rounded-lg bg-[#0b1020] border border-[#1e2a4a]">
-                              <span className="text-slate-400 block text-[10px]">Communication</span>
-                              <span className="font-bold text-white text-sm">
-                                {selectedAgentProfile.assessment_summary.scores.communication ?? '—'}%
-                              </span>
-                            </div>
-                            <div className="p-2.5 rounded-lg bg-[#0b1020] border border-[#1e2a4a]">
-                              <span className="text-slate-400 block text-[10px]">Product Knowledge</span>
-                              <span className="font-bold text-white text-sm">
-                                {selectedAgentProfile.assessment_summary.scores.product_knowledge ?? '—'}%
-                              </span>
-                            </div>
-                            <div className="p-2.5 rounded-lg bg-[#0b1020] border border-[#1e2a4a]">
-                              <span className="text-slate-400 block text-[10px]">Sales Outreach</span>
-                              <span className="font-bold text-white text-sm">
-                                {selectedAgentProfile.assessment_summary.scores.sales_skill ?? '—'}%
-                              </span>
-                            </div>
-                            <div className="p-2.5 rounded-lg bg-[#0b1020] border border-[#1e2a4a]">
-                              <span className="text-slate-400 block text-[10px]">Customer Service</span>
-                              <span className="font-bold text-white text-sm">
-                                {selectedAgentProfile.assessment_summary.scores.customer_service ?? '—'}%
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-
-            {/* Footer */}
-            <div className="p-4 border-t border-[#1b2542] flex items-center justify-between bg-[#0d1428]">
-              <span className="text-xs text-slate-500">
-                VerifyMesh Talent Dossier &bull; Officer Inspection Mode
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsAgentModalOpen(false);
-                  setSelectedAgent(null);
-                  setSelectedAgentProfile(null);
-                }}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#12192e] text-slate-300 hover:text-white hover:bg-[#1a2542] border border-[#2b3a67] transition-all cursor-pointer"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AgentDossierModal
+        isOpen={Boolean(isAgentModalOpen && selectedAgent)}
+        agent={selectedAgent}
+        profile={selectedAgentProfile}
+        isLoading={isLoadingAgentProfile}
+        onClose={() => {
+          setIsAgentModalOpen(false);
+          setSelectedAgent(null);
+          setSelectedAgentProfile(null);
+        }}
+        onOpenTaskApplicants={(tid) => navigate(`/workforce/tasks/${tid}/applicants`)}
+      />
 
 
 
@@ -3336,7 +3038,7 @@ export const AdminDashboard = () => {
       {isApplicantsModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
           <div
-            className="w-full max-w-4xl max-h-[90vh] bg-[#0b1020] rounded-2xl shadow-2xl border border-[#202e52] flex flex-col overflow-hidden transition-all text-[#e8ebf7]"
+            className="w-full max-w-6xl max-h-[90vh] bg-[#0b1020] rounded-2xl shadow-2xl border border-[#202e52] flex flex-col overflow-hidden transition-all text-[#e8ebf7]"
             role="dialog"
             aria-modal="true"
           >
@@ -3368,6 +3070,9 @@ export const AdminDashboard = () => {
                   setIsApplicantsModalOpen(false);
                   setSelectedTaskForApplicants(null);
                   setTaskApplicants([]);
+                  setApplicantSortBy('fit_desc');
+                  setApplicantEligibilityFilter('ALL');
+                  setHighlightedApplicantId(null);
                 }}
                 className="text-slate-400 hover:text-white p-2 rounded-xl hover:bg-[#151f38] transition-colors cursor-pointer"
                 aria-label="Close dialog"
@@ -3391,16 +3096,361 @@ export const AdminDashboard = () => {
                     No agents have submitted an application for this task yet. Applications appear here as soon as eligible candidates apply.
                   </p>
                 </div>
-              ) : (
-                <div className="space-y-4">
-                  {taskApplicants.map((app) => {
+              ) : (() => {
+                const remainingPositions =
+                  selectedTaskForApplicants?.remaining_positions ??
+                  Math.max(
+                    0,
+                    (selectedTaskForApplicants?.positions_count || 1) -
+                      taskApplicants.filter(a => a.status === 'Assigned').length
+                  );
+
+                return (
+                <div className="space-y-5">
+                  {/* Side-by-Side Candidate Comparison & ML Ranking Matrix */}
+                  <div className="rounded-xl border border-[#1b2542] bg-[#0d1428] overflow-hidden shadow-lg">
+                    {/* Panel Header */}
+                    <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#0d1428]">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <BrainCircuit className="w-4 h-4 text-indigo-400 shrink-0" />
+                          <h4 className="text-xs sm:text-sm font-bold font-sora text-white">
+                            Candidate Comparison &amp; Stage 2 ML Ranking
+                          </h4>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Stage 1 prerequisites remain a hard gate; Stage 2 LR v3 (&tau; = 0.60) provides advisory ranking among eligible candidates.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-500/30">
+                          Eligible: {applicantSummary.eligibleCount}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-950/60 text-rose-300 border border-rose-500/30">
+                          Blocked: {applicantSummary.ineligibleCount}
+                        </span>
+                        {applicantSummary.topApplicant && (
+                          <span className="px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-950/70 text-indigo-200 border border-indigo-500/40">
+                            Top Advisory Fit: {applicantSummary.topApplicant.full_name} ({applicantSummary.topApplicant.suitability_percent}%)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Toolbar Row */}
+                    <div className="px-4 py-2.5 bg-[#070b14]/80 border-y border-[#1b2542] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setApplicantEligibilityFilter('ALL')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer ${
+                            applicantEligibilityFilter === 'ALL'
+                              ? 'bg-indigo-600 text-white border-indigo-500'
+                              : 'bg-[#0d1428] text-slate-300 border-[#1b2542] hover:border-[#2b3a67]'
+                          }`}
+                        >
+                          All ({applicantSummary.total})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setApplicantEligibilityFilter('ELIGIBLE')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer ${
+                            applicantEligibilityFilter === 'ELIGIBLE'
+                              ? 'bg-emerald-700 text-white border-emerald-500'
+                              : 'bg-[#0d1428] text-slate-300 border-[#1b2542] hover:border-[#2b3a67]'
+                          }`}
+                        >
+                          Stage 1 Eligible ({applicantSummary.eligibleCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setApplicantEligibilityFilter('INELIGIBLE')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer ${
+                            applicantEligibilityFilter === 'INELIGIBLE'
+                              ? 'bg-rose-700 text-white border-rose-500'
+                              : 'bg-[#0d1428] text-slate-300 border-[#1b2542] hover:border-[#2b3a67]'
+                          }`}
+                        >
+                          Blocked ({applicantSummary.ineligibleCount})
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <ArrowUpDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                        <select
+                          aria-label="Sort candidate comparison table"
+                          value={applicantSortBy}
+                          onChange={(e) => setApplicantSortBy(e.target.value)}
+                          className="px-2.5 py-1 rounded-lg bg-[#0d1428] border border-[#2b3a67] text-xs font-medium text-slate-200 focus:outline-none focus:border-indigo-400 cursor-pointer"
+                        >
+                          <option value="fit_desc">Sort: Stage 2 Fit % (Highest)</option>
+                          <option value="score_desc">Sort: Assessment Score (Highest)</option>
+                          <option value="exp_desc">Sort: Verified Experience (Highest)</option>
+                          <option value="applied_desc">Sort: Most Recently Applied</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Responsive Matrix Table */}
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#1b2542] bg-[#070b14]/60 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            <th className="py-2.5 px-3 whitespace-nowrap">Rank</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Candidate</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Stage 1 Gate</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Verified Exp</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Certs</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Assessment</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Stage 2 Fit (Advisory)</th>
+                            <th className="py-2.5 px-3 text-right whitespace-nowrap">Quick Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1b2542]/70">
+                          {displayedApplicants.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="py-6 px-4 text-center text-slate-400">
+                                <p className="text-xs mb-2">No applicants match the current filter.</p>
+                                <button
+                                  type="button"
+                                  onClick={() => setApplicantEligibilityFilter('ALL')}
+                                  className="px-3 py-1 rounded-lg text-xs font-semibold bg-[#15203d] text-indigo-300 hover:text-white border border-[#2b3a67] cursor-pointer"
+                                >
+                                  Reset Filter to All
+                                </button>
+                              </td>
+                            </tr>
+                          ) : (
+                            displayedApplicants.map((app) => {
+                              const isAssignedRow = app.status === 'Assigned';
+                              const isShortlistedRow = app.status === 'Shortlisted';
+                              const isRejectedRow = app.status === 'Rejected';
+
+                              const missingGates = [];
+                              if (app.prerequisites) {
+                                if (!app.prerequisites.exp_met) missingGates.push('Exp');
+                                if (!app.prerequisites.cert_met) missingGates.push('Cert');
+                                if (!app.prerequisites.assessment_met) missingGates.push('Assessment');
+                              }
+
+                              const hasStage2Score =
+                                Boolean(app.meets_prerequisites) &&
+                                app.suitability_percent !== null &&
+                                app.suitability_percent !== undefined;
+
+                              const tierCode = app.advisory_tier_code;
+                              const tierName = app.advisory_tier || app.suitability_label;
+                              const barColorClass =
+                                tierName === 'Strong Fit' || tierCode === 'strong'
+                                  ? 'bg-emerald-500'
+                                  : tierName === 'Moderate Fit' || tierCode === 'moderate'
+                                  ? 'bg-blue-500'
+                                  : 'bg-amber-500';
+                              const tierTextClass =
+                                tierName === 'Strong Fit' || tierCode === 'strong'
+                                  ? 'text-emerald-300'
+                                  : tierName === 'Moderate Fit' || tierCode === 'moderate'
+                                  ? 'text-blue-300'
+                                  : 'text-amber-300';
+
+                              return (
+                                <tr key={`matrix-${app.application_id}`} className="hover:bg-[#111933]/80 transition-colors">
+                                  {/* Rank */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    {app.eligible_rank ? (
+                                      <span
+                                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                          app.eligible_rank === 1
+                                            ? 'bg-emerald-600/90 text-white border border-emerald-400/60'
+                                            : 'bg-indigo-950 text-indigo-300 border border-indigo-500/40'
+                                        }`}
+                                      >
+                                        #{app.eligible_rank}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-500">&mdash;</span>
+                                    )}
+                                  </td>
+
+                                  {/* Candidate */}
+                                  <td className="py-2.5 px-3">
+                                    <div className="font-semibold text-white whitespace-nowrap">{app.full_name}</div>
+                                    <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border ${
+                                          isAssignedRow
+                                            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                                            : isShortlistedRow
+                                            ? 'bg-blue-950/70 text-blue-300 border-blue-500/40'
+                                            : isRejectedRow
+                                            ? 'bg-rose-950/70 text-rose-300 border-rose-500/40'
+                                            : 'bg-slate-900/70 text-slate-400 border-slate-700/50'
+                                        }`}
+                                      >
+                                        {app.status}
+                                      </span>
+                                      {app.live_check_status && app.live_check_status !== 'NOT_REQUESTED' && (
+                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-950/60 text-amber-300 border border-amber-500/30">
+                                          <Video className="w-2.5 h-2.5" />
+                                          {app.live_check_status}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+
+                                  {/* Stage 1 Gate */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    {app.meets_prerequisites ? (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-950/70 text-emerald-300 border border-emerald-500/40">
+                                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                        Eligible
+                                      </span>
+                                    ) : (
+                                      <div>
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-950/70 text-rose-300 border border-rose-500/40">
+                                          <XCircle className="w-3 h-3 text-rose-400" />
+                                          Blocked
+                                        </span>
+                                        {missingGates.length > 0 && (
+                                          <div className="text-[10px] text-rose-300/80 mt-0.5">
+                                            Missing: {missingGates.join(', ')}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </td>
+
+                                  {/* Verified Exp */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                                      {app.prerequisites?.exp_met ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      ) : (
+                                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                      )}
+                                      {app.experience_months ?? 0} mos
+                                    </span>
+                                  </td>
+
+                                  {/* Certs */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                                      {app.prerequisites?.cert_met ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      ) : (
+                                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                      )}
+                                      {app.certifications?.length || 0} verified
+                                    </span>
+                                  </td>
+
+                                  {/* Assessment */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                                      {app.prerequisites?.assessment_met ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      ) : (
+                                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                      )}
+                                      {app.latest_score !== null && app.latest_score !== undefined
+                                        ? `${app.latest_score}%`
+                                        : 'Not assessed'}
+                                    </span>
+                                  </td>
+
+                                  {/* Stage 2 Fit (Advisory) */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    {!app.meets_prerequisites ? (
+                                      <div>
+                                        <span className="text-[11px] font-semibold text-slate-400">Not Scored</span>
+                                        <div className="text-[10px] text-rose-300/80">Stage 1 Failed</div>
+                                      </div>
+                                    ) : hasStage2Score ? (
+                                      <div className="space-y-1">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-bold text-white font-mono">{app.suitability_percent}%</span>
+                                          <span className={`text-[10px] font-semibold ${tierTextClass}`}>
+                                            {tierName}
+                                          </span>
+                                        </div>
+                                        <div className="w-20 h-1.5 rounded-full bg-[#151f38] overflow-hidden">
+                                          <div
+                                            className={`h-full rounded-full ${barColorClass}`}
+                                            style={{ width: `${Math.min(100, Math.max(0, Number(app.suitability_percent) || 0))}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <span className="text-[11px] text-slate-400">Unavailable</span>
+                                    )}
+                                  </td>
+
+                                  {/* Quick Action */}
+                                  <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1.5 justify-end">
+                                      <button
+                                        type="button"
+                                        onClick={() => scrollToApplicantCard(app.application_id)}
+                                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#12192e] text-indigo-300 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
+                                      >
+                                        Inspect
+                                      </button>
+                                      {!isAssignedRow &&
+                                        !isRejectedRow &&
+                                        app.meets_prerequisites &&
+                                        selectedTaskForApplicants?.status === 'ACTIVE' &&
+                                        remainingPositions > 0 && (
+                                          <button
+                                            type="button"
+                                            disabled={isActionProcessing}
+                                            onClick={() => openAssignConfirmation(app)}
+                                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-all cursor-pointer disabled:opacity-50"
+                                          >
+                                            Assign
+                                          </button>
+                                        )}
+                                      {isAssignedRow && (
+                                        <span className="text-[11px] font-semibold text-emerald-400 px-1.5">
+                                          Assigned
+                                        </span>
+                                      )}
+                                      {isRejectedRow && (
+                                        <span className="text-[11px] font-semibold text-rose-400 px-1.5">
+                                          Rejected
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Detailed Candidate Dossiers */}
+                  <div className="flex items-center justify-between pt-1">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                      Detailed Candidate Dossiers ({displayedApplicants.length})
+                    </h4>
+                    <span className="text-[11px] text-slate-500">
+                      Ordered to match comparison table above
+                    </span>
+                  </div>
+
+                  <div className="space-y-4">
+                  {displayedApplicants.map((app) => {
                     const isAssigned = app.status === 'Assigned';
                     const isShortlisted = app.status === 'Shortlisted';
                     const isRejected = app.status === 'Rejected';
+                    const isHighlighted = highlightedApplicantId === app.application_id;
 
                     return (
                       <div
                         key={app.application_id}
+                        id={`applicant-card-${app.application_id}`}
                         className={`p-5 rounded-xl border transition-all ${
                           isAssigned
                             ? 'bg-emerald-950/30 border-emerald-500/40'
@@ -3409,7 +3459,7 @@ export const AdminDashboard = () => {
                             : isRejected
                             ? 'bg-rose-950/20 border-rose-900/40 opacity-75'
                             : 'bg-[#0d1428] border-[#1b2542] hover:border-[#2b3a67]'
-                        }`}
+                        } ${isHighlighted ? 'ring-2 ring-indigo-400/80 shadow-lg shadow-indigo-950/50' : ''}`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#1b2542]">
                           <div>
@@ -3469,11 +3519,22 @@ export const AdminDashboard = () => {
                           <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                             {!isAssigned && !isRejected && (
                               <>
+                                {app.status === 'Application Submitted' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateApplicationStatus(app.application_id, 'Under Review')}
+                                    disabled={isActionProcessing}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#15203d] text-slate-200 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
+                                  >
+                                    Under Review
+                                  </button>
+                                )}
                                 {!isShortlisted && (
                                   <button
                                     type="button"
                                     onClick={() => handleUpdateApplicationStatus(app.application_id, 'Shortlisted')}
                                     disabled={isActionProcessing}
+                                    title="Provisional shortlist only — does not assign the task"
                                     className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#15203d] text-indigo-300 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
                                   >
                                     Shortlist
@@ -3499,7 +3560,7 @@ export const AdminDashboard = () => {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleAssignTask(app.application_id)}
+                                  onClick={() => openAssignConfirmation(app)}
                                   disabled={
                                     isActionProcessing ||
                                     !app.meets_prerequisites ||
@@ -3509,12 +3570,12 @@ export const AdminDashboard = () => {
                                   }
                                   title={
                                     !app.meets_prerequisites
-                                      ? 'Applicant does not satisfy all mandatory prerequisites'
+                                      ? (app.unmet_requirements?.[0] || 'Applicant does not satisfy all mandatory prerequisites')
                                       : selectedTaskForApplicants?.status !== 'ACTIVE'
                                       ? `Task is ${selectedTaskForApplicants?.status || 'unavailable'} (must be ACTIVE)`
-                                      : 'Assign this task to applicant'
+                                      : 'Review eligibility summary and confirm formal assignment'
                                   }
-                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   <span>Assign Task</span>
@@ -3523,25 +3584,168 @@ export const AdminDashboard = () => {
                             )}
                             {isAssigned && (
                               <div className="flex items-center gap-2 flex-wrap justify-end">
-                                <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/70 px-3 py-1 rounded-lg border border-emerald-500/40">
+                                <span
+                                  className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-lg border ${
+                                    app.assignment_status === 'COMPLETED'
+                                      ? 'text-indigo-200 bg-indigo-950/70 border-indigo-500/40'
+                                      : 'text-emerald-300 bg-emerald-950/70 border-emerald-500/40'
+                                  }`}
+                                >
                                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                                   <span>
-                                    Assigned{app.assigned_at ? ` (${new Date(app.assigned_at).toLocaleDateString()})` : ''}
+                                    {app.assignment_status === 'COMPLETED' ? 'Completed' : 'Assigned'}
+                                    {app.assigned_at ? ` (${new Date(app.assigned_at).toLocaleDateString()})` : ''}
                                   </span>
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleUnassignTask(app.application_id)}
-                                  disabled={isActionProcessing}
-                                  title="Cancel assignment and reopen position"
-                                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-950/40 text-amber-300 hover:text-white border border-amber-500/40 cursor-pointer disabled:opacity-50"
-                                >
-                                  Unassign
-                                </button>
+                                {app.assignment_status !== 'COMPLETED' && (
+                                  <>
+                                    {app.assignment_id && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setAssignmentActionForm({
+                                            type: 'complete',
+                                            applicationId: app.application_id,
+                                            assignmentId: app.assignment_id,
+                                            notes: '',
+                                          })
+                                        }
+                                        disabled={isActionProcessing}
+                                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-950/60 text-indigo-200 hover:text-white border border-indigo-500/40 cursor-pointer disabled:opacity-50"
+                                      >
+                                        Mark Completed
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setAssignmentActionForm({
+                                          type: 'cancel',
+                                          applicationId: app.application_id,
+                                          assignmentId: app.assignment_id || null,
+                                          notes: '',
+                                        })
+                                      }
+                                      disabled={isActionProcessing}
+                                      title="Cancel assignment and reopen position"
+                                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-950/40 text-amber-300 hover:text-white border border-amber-500/40 cursor-pointer disabled:opacity-50"
+                                    >
+                                      Cancel Assignment
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             )}
                           </div>
                         </div>
+
+                        {/* Formal Assignment Record Summary & Lifecycle Action Form */}
+                        {isAssigned && (
+                          <div className="mt-3 p-3.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 text-xs space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {app.assignment_id && (
+                                  <span className="font-mono font-bold text-emerald-300">
+                                    Ref: VM-ASG-{String(app.assignment_id).padStart(4, '0')}
+                                  </span>
+                                )}
+                                {app.assigned_by_name && (
+                                  <span className="text-slate-300">
+                                    Assigned by <strong className="text-white">{app.assigned_by_name}</strong>
+                                  </span>
+                                )}
+                                {app.assignment_start_date && (
+                                  <span className="text-slate-300">
+                                    &bull; Start: <strong className="text-white">{String(app.assignment_start_date).split('T')[0]}</strong>
+                                  </span>
+                                )}
+                                {app.assignment_end_date && (
+                                  <span className="text-slate-300">
+                                    &bull; End: <strong className="text-white">{String(app.assignment_end_date).split('T')[0]}</strong>
+                                  </span>
+                                )}
+                              </div>
+                              {app.assignment_status === 'COMPLETED' && app.assignment_completed_at && (
+                                <span className="text-[11px] text-indigo-300 font-semibold">
+                                  Completed {new Date(app.assignment_completed_at).toLocaleDateString()}
+                                </span>
+                              )}
+                            </div>
+
+                            {app.assignment_instructions && (
+                              <p className="text-[11px] text-slate-300 leading-relaxed">
+                                <span className="font-semibold text-slate-200">Instructions:</span>{' '}
+                                {app.assignment_instructions}
+                              </p>
+                            )}
+                            {app.assignment_completion_notes && (
+                              <p className="text-[11px] text-indigo-200 leading-relaxed">
+                                <span className="font-semibold">Completion Notes:</span>{' '}
+                                {app.assignment_completion_notes}
+                              </p>
+                            )}
+
+                            {assignmentActionForm.applicationId === app.application_id && (
+                              <form
+                                onSubmit={
+                                  assignmentActionForm.type === 'complete'
+                                    ? handleCompleteAssignment
+                                    : handleCancelAssignment
+                                }
+                                className="pt-2.5 mt-2 border-t border-emerald-500/20 space-y-2"
+                              >
+                                <label className="block text-[11px] font-semibold text-white">
+                                  {assignmentActionForm.type === 'complete'
+                                    ? 'Completion Notes (Optional)'
+                                    : 'Cancellation Reason (Optional)'}
+                                </label>
+                                <input
+                                  type="text"
+                                  value={assignmentActionForm.notes}
+                                  onChange={(e) =>
+                                    setAssignmentActionForm(prev => ({ ...prev, notes: e.target.value }))
+                                  }
+                                  placeholder={
+                                    assignmentActionForm.type === 'complete'
+                                      ? 'Summarize deliverable sign-off or completion outcome...'
+                                      : 'Reason for cancelling this assignment and reopening the slot...'
+                                  }
+                                  className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-[#2b3a67] text-xs text-white focus:outline-none focus:border-indigo-500"
+                                />
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isActionProcessing}
+                                    onClick={() =>
+                                      setAssignmentActionForm({
+                                        type: null,
+                                        applicationId: null,
+                                        assignmentId: null,
+                                        notes: '',
+                                      })
+                                    }
+                                    className="px-3 py-1 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white cursor-pointer"
+                                  >
+                                    Close
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={isActionProcessing}
+                                    className={`px-3 py-1 rounded-lg text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50 ${
+                                      assignmentActionForm.type === 'complete'
+                                        ? 'bg-indigo-600 hover:bg-indigo-500'
+                                        : 'bg-amber-600 hover:bg-amber-500'
+                                    }`}
+                                  >
+                                    {assignmentActionForm.type === 'complete'
+                                      ? 'Confirm Completion'
+                                      : 'Confirm Cancellation'}
+                                  </button>
+                                </div>
+                              </form>
+                            )}
+                          </div>
+                        )}
 
                         {/* Optional Inline Schedule Live Check Form */}
                         {liveCheckForm.applicationId === app.application_id && (
@@ -3736,37 +3940,34 @@ export const AdminDashboard = () => {
                           </div>
                         </div>
 
-                        {(app.specialisations?.length > 0 || app.declared_skills?.length > 0) && (
-                          <div className="mt-2.5 p-2.5 rounded-xl bg-[#070b14] border border-[#1b2542] flex items-center gap-2 flex-wrap text-[11px]">
-                            <span className="text-slate-400 font-medium">Profile Skills (Self-Declared):</span>
-                            {app.specialisations?.map((cat) => (
-                              <span key={`cat-${cat.category_id}`} className="px-2 py-0.5 rounded-md bg-indigo-950/60 text-indigo-300 border border-indigo-500/30 font-semibold">
-                                {cat.category_name}
-                              </span>
-                            ))}
-                            {app.declared_skills?.slice(0, 6).map((sk) => (
-                              <span key={`sk-${sk.skill_id}`} className="px-2 py-0.5 rounded-md bg-[#131d3b] text-slate-200 border border-[#24335c]">
-                                {sk.skill_name}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {/* Stage 1 Ineligible Notice — Explains why Stage 2 is not run */}
+                        {/* Stage 1 Ineligible Notice — Explains exact unmet requirements & blocks formal assignment */}
                         {!app.meets_prerequisites && (
-                          <div className="mt-3 p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-slate-300 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 text-xs">
-                              <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                              <div>
-                                <span className="font-bold text-white">Ineligible — Stage 1 Gate Incomplete</span>
-                                <p className="text-[11px] text-slate-400">
-                                  Stage 2 suitability scoring is not executed for applicants who do not meet mandatory prerequisites.
-                                </p>
+                          <div className="mt-3 p-3.5 rounded-xl bg-rose-950/25 border border-rose-500/35 text-slate-200 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2 text-xs">
+                                <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                                <span className="font-bold text-white">
+                                  Formal Assignment Blocked — Unmet Mandatory Requirements
+                                </span>
                               </div>
+                              <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-rose-950/70 text-rose-300 border border-rose-500/40 shrink-0">
+                                Stage 1 Failed &bull; Stage 2 Bypassed
+                              </span>
                             </div>
-                            <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-rose-950/70 text-rose-300 border border-rose-500/40 shrink-0">
-                              Stage 2 Bypassed
-                            </span>
+                            {Array.isArray(app.unmet_requirements) && app.unmet_requirements.length > 0 ? (
+                              <ul className="list-disc pl-6 space-y-0.5 text-[11px] text-rose-200/90">
+                                {app.unmet_requirements.map((req, idx) => (
+                                  <li key={idx}>{req}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="text-[11px] text-slate-300">
+                                Applicant must satisfy all verified experience, certification, and assessment thresholds before formal assignment.
+                              </p>
+                            )}
+                            <p className="text-[10px] text-slate-400">
+                              You may place this applicant under review or provisionally shortlist them while requirements remain outstanding, but formal assignment cannot proceed until Stage 1 passes.
+                            </p>
                           </div>
                         )}
 
@@ -3981,14 +4182,19 @@ export const AdminDashboard = () => {
                       </div>
                     );
                   })}
+                  </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             {/* Footer */}
             <div className="p-4 border-t border-[#1b2542] bg-[#0d1428] flex items-center justify-between">
               <span className="text-xs text-slate-400 font-medium">
                 {taskApplicants.length} applicant{taskApplicants.length === 1 ? '' : 's'} on record
+                {displayedApplicants.length !== taskApplicants.length
+                  ? ` \u00b7 Showing ${displayedApplicants.length} matching filter`
+                  : ''}
               </span>
               <button
                 type="button"
@@ -3996,6 +4202,9 @@ export const AdminDashboard = () => {
                   setIsApplicantsModalOpen(false);
                   setSelectedTaskForApplicants(null);
                   setTaskApplicants([]);
+                  setApplicantSortBy('fit_desc');
+                  setApplicantEligibilityFilter('ALL');
+                  setHighlightedApplicantId(null);
                 }}
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#12192e] text-slate-300 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
               >
@@ -4007,82 +4216,26 @@ export const AdminDashboard = () => {
       )}
 
       {/* ========================================================= */}
-      {/* MODAL: ASSIGNMENT WARNING (SCORE BELOW ADVISORY THRESHOLD) */}
+      {/* MODAL: FORMAL TASK ASSIGNMENT CONFIRMATION SUMMARY */}
       {/* ========================================================= */}
-      {assignWarningModal.isOpen && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-          <div
-            className="w-full max-w-lg bg-[#0b1020] rounded-2xl shadow-2xl border border-amber-500/50 flex flex-col overflow-hidden text-[#e8ebf7]"
-            role="dialog"
-            aria-modal="true"
-          >
-            <div className="p-5 border-b border-[#1b2542] flex items-center justify-between bg-amber-950/20">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-950/80 border border-amber-500/40 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5 text-amber-400" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold font-sora text-white">
-                    Advisory Suitability Warning
-                  </h3>
-                  <span className="text-xs text-amber-300 font-medium">
-                    Administrative Override Required
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAssignWarningModal({ isOpen: false, applicant: null, overrideReason: '' })}
-                className="text-slate-400 hover:text-white p-2 rounded-xl hover:bg-[#151f38] transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4 text-xs sm:text-sm">
-              <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 space-y-1.5">
-                <p className="font-semibold text-white">
-                  Candidate suitability score ({assignWarningModal.applicant?.suitability_percent}%) is below the advisory threshold (&tau; = {assignWarningModal.applicant?.applied_threshold ?? '0.60'}).
-                </p>
-                <p className="text-xs text-amber-200/80 leading-relaxed">
-                  Stage 2 Machine Learning recommends manual workforce review for candidate <strong className="text-white">{assignWarningModal.applicant?.full_name}</strong>. While authorized administrators retain final authority to assign this task, platform governance requires an override justification to be logged to the immutable audit trail.
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider block">
-                  Override Justification <span className="text-amber-400">*</span>
-                </label>
-                <textarea
-                  rows={3}
-                  value={assignWarningModal.overrideReason}
-                  onChange={(e) => setAssignWarningModal(prev => ({ ...prev, overrideReason: e.target.value }))}
-                  placeholder="Provide authoritative reasoning for assigning below threshold (e.g. Exceptional verified domain experience in supervisor reference)..."
-                  className="w-full p-3 rounded-xl bg-[#070b14] border border-[#1b2542] focus:border-amber-500 focus:outline-none text-white text-xs placeholder:text-slate-500 transition-colors"
-                />
-              </div>
-            </div>
-
-            <div className="p-4 border-t border-[#1b2542] bg-[#0d1428] flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setAssignWarningModal({ isOpen: false, applicant: null, overrideReason: '' })}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#12192e] text-slate-300 hover:text-white border border-[#2b3a67] transition-all cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => handleAssignTask(assignWarningModal.applicant?.application_id, assignWarningModal.overrideReason)}
-                disabled={!assignWarningModal.overrideReason?.trim() || isActionProcessing}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 disabled:opacity-50 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                {isActionProcessing ? 'Logging Override...' : 'Confirm Assignment & Log Override'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AssignmentConfirmationModal
+        isOpen={assignConfirmModal.isOpen}
+        onClose={() =>
+          setAssignConfirmModal({
+            isOpen: false,
+            applicant: null,
+            error: null,
+            unmetRequirements: [],
+          })
+        }
+        applicant={assignConfirmModal.applicant}
+        task={selectedTaskForApplicants}
+        officer={user}
+        onConfirm={handleConfirmAssignment}
+        isSubmitting={isActionProcessing}
+        serverError={assignConfirmModal.error}
+        serverUnmetRequirements={assignConfirmModal.unmetRequirements}
+      />
 
       {/* Account Security & My Active Sessions Modal */}
       {isMySessionsOpen && (

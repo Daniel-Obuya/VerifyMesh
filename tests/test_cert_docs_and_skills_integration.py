@@ -434,6 +434,83 @@ class TestCertDocsAndSkillsIntegration(unittest.TestCase):
         r_rem = self.client.delete(f"/api/competency/profile/skills/{first_skill['skill_id']}", headers=self.agent1_headers)
         self.assertEqual(r_rem.status_code, 200)
 
+    def test_07_duplicate_document_sha256_fraud_detection(self):
+        unique_pdf = b"%PDF-1.4\n%unique-fraud-check-" + uuid.uuid4().hex.encode("ascii") + b"\n%%EOF\n"
+        cnum1 = f"TEST-DUP1-{uuid.uuid4().hex[:8]}"
+        cnum2 = f"TEST-DUP2-{uuid.uuid4().hex[:8]}"
+
+        # Agent 1 uploads unique PDF
+        r1 = self.client.post(
+            "/api/competency/certifications",
+            headers=self.agent1_headers,
+            data={
+                "certification_name": "Sales & Product Certification",
+                "issuing_organization": "Academy A",
+                "certificate_number": cnum1,
+                "issue_date": "2025-03-01",
+                "document": (io.BytesIO(unique_pdf), "agent1_cert.pdf", "application/pdf"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r1.status_code, 201, r1.get_json())
+        d1 = r1.get_json()["data"]
+        cid1 = d1["agent_certification_id"]
+        self.created_cert_ids.append(cid1)
+
+        # Agent 2 uploads identical bytes under a different filename & cert number
+        r2 = self.client.post(
+            "/api/competency/certifications",
+            headers=self.agent2_headers,
+            data={
+                "certification_name": "Sales & Product Certification",
+                "issuing_organization": "Academy B",
+                "certificate_number": cnum2,
+                "issue_date": "2025-03-02",
+                "document": (io.BytesIO(unique_pdf), "totally_different_name.pdf", "application/pdf"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r2.status_code, 201, r2.get_json())
+        d2 = r2.get_json()["data"]
+        cid2 = d2["agent_certification_id"]
+        self.created_cert_ids.append(cid2)
+
+        # Submitting agent sees normal PENDING status and no internal fraud flags
+        self.assertEqual(d2["status"], "PENDING")
+        self.assertNotIn("is_duplicate_document", d2)
+
+        # Workforce Officer queue flags both submissions with duplicate matches
+        r_queue = self.client.get("/api/admin/verifications", headers=self.officer_headers)
+        self.assertEqual(r_queue.status_code, 200)
+        pending = r_queue.get_json()["data"]["certifications"]
+        row1 = next(c for c in pending if c["agent_certification_id"] == cid1)
+        row2 = next(c for c in pending if c["agent_certification_id"] == cid2)
+        self.assertTrue(row1["is_duplicate_document"])
+        self.assertTrue(row2["is_duplicate_document"])
+        self.assertGreaterEqual(row2["duplicate_match_count"], 1)
+        self.assertTrue(any(m["agent_certification_id"] == cid1 for m in row2["duplicate_matches"]))
+        self.assertIsNotNone(row2["document_sha256_short"])
+
+        # Platform Admin credential governance reflects duplicate count & row flags
+        r_gov = self.client.get("/api/platform-admin/credentials/governance", headers=self.padmin_headers)
+        self.assertEqual(r_gov.status_code, 200)
+        gov = r_gov.get_json()["data"]
+        self.assertGreaterEqual(gov["summary"]["duplicate_flagged_count"], 2)
+        gov_row2 = next(c for c in gov["recent_verifications"] if c["agent_certification_id"] == cid2)
+        self.assertTrue(gov_row2["is_duplicate_document"])
+
+        # Audit log recorded CERTIFICATION_DUPLICATE_DOCUMENT_DETECTED
+        conn = get_mysql_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'CERTIFICATION_DUPLICATE_DOCUMENT_DETECTED' AND entity_id = %s",
+                    (cid2,),
+                )
+                self.assertGreaterEqual(cur.fetchone()["cnt"], 1)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

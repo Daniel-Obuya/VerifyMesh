@@ -1559,27 +1559,12 @@ def reset_agent_assessment(user_id):
         conn.close()
 
 
-def get_agent_tasks_with_eligibility(user_id):
+def get_agent_tasks_with_eligibility(user_id, include_task_id=None):
     """
-    Retrieve all active tasks with independently evaluated requirements and status
+    Retrieve all active tasks (plus optional `include_task_id` if non-DRAFT) with
+    independently evaluated deterministic requirements and full structured specifications
     for the authenticated agent based on genuine database records.
-
-    Evaluates:
-      1. Mandatory certification requirements (from agent_certifications)
-      2. Task assessment completion & validity (from exam_results)
-      3. Competency threshold check (from ml_predictions)
-      4. Experience months (from agents)
-      5. Application status (from task_applications)
-
-    Follows the 8-step precedence rule:
-      1. If already assigned -> 'Assigned'
-      2. If application exists -> actual application status (e.g. 'Application Submitted', 'Under Review', 'Shortlisted', 'Rejected', 'Withdrawn')
-      3. If mandatory certification is missing -> 'Certification Required'
-      4. If mandatory requirement unresolved or awaiting administrative decision -> 'Verification Pending'
-      5. If required task-specific assessment has not been completed -> 'Assessment Needed'
-      6. If assessment results are pending review -> 'Under Review'
-      7. If all prerequisites and required evaluation passed -> 'Ready to Apply'
-      8. Otherwise -> actual blocking requirement (e.g. 'Requires Advanced', 'Requires 12 Months Experience')
+    Internal Stage 2 ML suitability outputs are strictly omitted for Agents.
     """
     conn = get_mysql_connection()
     if not conn:
@@ -1596,7 +1581,7 @@ def get_agent_tasks_with_eligibility(user_id):
             if not agent:
                 return []
             agent_id = agent["agent_id"]
-            agent_exp_months = int(agent["experience_months"] or 0)
+            agent_exp_months = _compute_verified_experience_months(cursor, agent_id, agent["experience_months"] or 0)
             agent_status = agent["status"]
 
             # 2. Check for non-destructive reset using auto-increment log_id
@@ -1670,7 +1655,7 @@ def get_agent_tasks_with_eligibility(user_id):
             """, (agent_id,))
             latest_exam_results = {r["exam_id"]: r for r in cursor.fetchall()}
 
-            # 4. Agent's active certifications
+            # 4. Agent's active, pending, and rejected certifications
             cursor.execute("""
                 SELECT ac.certification_id, c.certification_name, c.category_id, ac.status, ac.expiry_date
                 FROM agent_certifications ac
@@ -1701,7 +1686,6 @@ def get_agent_tasks_with_eligibility(user_id):
             """, (agent_id,))
             passed_topic_cat_ids = {r["category_id"] for r in cursor.fetchall() if r.get("category_id") is not None}
 
-            # Check if agent has pending certifications
             cursor.execute("""
                 SELECT ac.certification_id, c.certification_name
                 FROM agent_certifications ac
@@ -1710,15 +1694,54 @@ def get_agent_tasks_with_eligibility(user_id):
             """, (agent_id,))
             pending_certs = {r["certification_id"]: r["certification_name"] for r in cursor.fetchall()}
 
-            # 5. Agent's existing task applications
             cursor.execute("""
-                SELECT task_id, status, applied_at, notes
+                SELECT ac.certification_id, c.certification_name
+                FROM agent_certifications ac
+                JOIN certifications c ON ac.certification_id = c.certification_id
+                WHERE ac.agent_id = %s AND ac.status = 'REJECTED'
+            """, (agent_id,))
+            rejected_certs = {r["certification_id"]: r["certification_name"] for r in cursor.fetchall()}
+
+            # 4c. Work experience verification summary for granular status classification
+            cursor.execute("""
+                SELECT verification_status, COUNT(*) AS cnt
+                FROM agent_experience
+                WHERE agent_id = %s
+                GROUP BY verification_status
+            """, (agent_id,))
+            exp_status_counts = {r["verification_status"]: int(r["cnt"] or 0) for r in cursor.fetchall()}
+            exp_verified_cnt = exp_status_counts.get("VERIFIED", 0)
+            exp_pending_cnt = exp_status_counts.get("PENDING", 0)
+            exp_rejected_cnt = exp_status_counts.get("REJECTED", 0)
+
+            # 5. Agent's existing task applications, confirmed assignments & task staffing counts
+            cursor.execute("""
+                SELECT application_id, task_id, status, applied_at, notes
                 FROM task_applications
                 WHERE agent_id = %s
             """, (agent_id,))
             applications = {r["task_id"]: r for r in cursor.fetchall()}
 
-            # 5b. Query passed topics for this agent from agent_topic_results
+            cursor.execute("""
+                SELECT assignment_id, application_id, task_id, assignment_status,
+                       assigned_at, start_date, end_date
+                FROM task_assignments
+                WHERE agent_id = %s AND assignment_status = 'ASSIGNED'
+                ORDER BY assignment_id DESC
+            """, (agent_id,))
+            active_assignments_by_task = {}
+            for asg in cursor.fetchall():
+                active_assignments_by_task.setdefault(asg["task_id"], asg)
+
+            cursor.execute("""
+                SELECT task_id, COUNT(*) AS assigned_count
+                FROM task_assignments
+                WHERE assignment_status = 'ASSIGNED'
+                GROUP BY task_id
+            """)
+            assigned_counts_by_task = {r["task_id"]: int(r["assigned_count"] or 0) for r in cursor.fetchall()}
+
+            # 5b. Query passed/latest topic results & in-progress attempts for this agent
             passed_topic_ids = set()
             latest_topic_results = {}
             reset_time = reset_row["created_at"] if reset_row else None
@@ -1742,6 +1765,13 @@ def get_agent_tasks_with_eligibility(user_id):
                     ) latest ON atr.result_id = latest.max_id
                 """, (agent_id, reset_time, reset_time))
                 latest_topic_results = {r["topic_id"]: r for r in cursor.fetchall()}
+
+            cursor.execute("""
+                SELECT DISTINCT topic_id
+                FROM assessment_attempts
+                WHERE agent_id = %s AND status = 'IN_PROGRESS' AND topic_id IS NOT NULL
+            """, (agent_id,))
+            in_progress_topic_ids = {r["topic_id"] for r in cursor.fetchall()}
 
             # Query attempt counts per topic for this agent (including EXPIRED and ABANDONED)
             cursor.execute("""
@@ -1785,7 +1815,7 @@ def get_agent_tasks_with_eligibility(user_id):
                         tat.is_mandatory,
                         top.topic_name,
                         top.description AS topic_description,
-                        top.passing_score AS topic_passing_score,
+                        COALESCE(tat.passing_score, top.passing_score) AS topic_passing_score,
                         top.estimated_minutes,
                         top.max_attempts
                     FROM task_assessment_topics tat
@@ -1818,55 +1848,127 @@ def get_agent_tasks_with_eligibility(user_id):
             except Exception as e:
                 logger.warning(f"Could not load exam_topics_map: {e}")
 
-            # 6. Retrieve all active tasks and requirements
-            cursor.execute("""
-                SELECT 
-                    t.task_id,
-                    t.category_id,
-                    c.category_name,
-                    t.task_name,
-                    t.description,
-                    t.status,
-                    t.work_arrangement,
-                    t.location,
-                    t.deliverables,
-                    t.required_skills,
-                    t.payment_type,
-                    t.currency,
-                    t.hourly_rate_min,
-                    t.hourly_rate_max,
-                    t.fixed_budget,
-                    t.positions_count,
-                    t.application_deadline,
-                    t.expected_duration,
-                    t.exam_id,
-                    ex.exam_name,
-                    ex.passing_score AS exam_passing_score,
-                    ex.description AS exam_description,
-                    tr.requirement_id,
-                    tr.minimum_competency,
-                    tr.required_certification_id,
-                    cert.certification_name AS required_certification_name,
-                    tr.minimum_experience_months,
-                    tr.exam_required
-                FROM tasks t
-                JOIN categories c ON t.category_id = c.category_id
-                LEFT JOIN exams ex ON t.exam_id = ex.exam_id
-                LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
-                LEFT JOIN certifications cert ON tr.required_certification_id = cert.certification_id
-                WHERE t.status = 'ACTIVE'
-                ORDER BY t.task_id ASC
-            """)
+            # 6. Retrieve all active tasks (plus optional include_task_id if non-DRAFT) and requirements
+            if include_task_id is not None:
+                cursor.execute("""
+                    SELECT 
+                        t.task_id,
+                        t.category_id,
+                        c.category_name,
+                        t.task_name,
+                        t.employer_name,
+                        t.description,
+                        t.role_purpose,
+                        t.intended_outcome,
+                        t.target_stakeholders,
+                        t.responsibilities_json,
+                        t.status,
+                        t.work_arrangement,
+                        t.location,
+                        t.working_hours,
+                        t.deliverables,
+                        t.deliverables_json,
+                        t.required_skills,
+                        t.skills_specification_json,
+                        t.tools_resources_json,
+                        t.payment_type,
+                        t.currency,
+                        t.hourly_rate_min,
+                        t.hourly_rate_max,
+                        t.fixed_budget,
+                        t.compensation_amount,
+                        t.payment_terms,
+                        t.payment_frequency,
+                        t.positions_count,
+                        t.application_deadline,
+                        t.expected_duration,
+                        t.start_date,
+                        t.work_conditions,
+                        t.exam_id,
+                        ex.exam_name,
+                        ex.passing_score AS exam_passing_score,
+                        ex.description AS exam_description,
+                        tr.requirement_id,
+                        tr.minimum_competency,
+                        tr.required_certification_id,
+                        cert.certification_name AS required_certification_name,
+                        tr.minimum_experience_months,
+                        tr.exam_required
+                    FROM tasks t
+                    JOIN categories c ON t.category_id = c.category_id
+                    LEFT JOIN exams ex ON t.exam_id = ex.exam_id
+                    LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
+                    LEFT JOIN certifications cert ON tr.required_certification_id = cert.certification_id
+                    WHERE (t.status = 'ACTIVE' OR (t.task_id = %s AND t.status != 'DRAFT'))
+                    ORDER BY t.task_id ASC
+                """, (include_task_id,))
+            else:
+                cursor.execute("""
+                    SELECT 
+                        t.task_id,
+                        t.category_id,
+                        c.category_name,
+                        t.task_name,
+                        t.employer_name,
+                        t.description,
+                        t.role_purpose,
+                        t.intended_outcome,
+                        t.target_stakeholders,
+                        t.responsibilities_json,
+                        t.status,
+                        t.work_arrangement,
+                        t.location,
+                        t.working_hours,
+                        t.deliverables,
+                        t.deliverables_json,
+                        t.required_skills,
+                        t.skills_specification_json,
+                        t.tools_resources_json,
+                        t.payment_type,
+                        t.currency,
+                        t.hourly_rate_min,
+                        t.hourly_rate_max,
+                        t.fixed_budget,
+                        t.compensation_amount,
+                        t.payment_terms,
+                        t.payment_frequency,
+                        t.positions_count,
+                        t.application_deadline,
+                        t.expected_duration,
+                        t.start_date,
+                        t.work_conditions,
+                        t.exam_id,
+                        ex.exam_name,
+                        ex.passing_score AS exam_passing_score,
+                        ex.description AS exam_description,
+                        tr.requirement_id,
+                        tr.minimum_competency,
+                        tr.required_certification_id,
+                        cert.certification_name AS required_certification_name,
+                        tr.minimum_experience_months,
+                        tr.exam_required
+                    FROM tasks t
+                    JOIN categories c ON t.category_id = c.category_id
+                    LEFT JOIN exams ex ON t.exam_id = ex.exam_id
+                    LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
+                    LEFT JOIN certifications cert ON tr.required_certification_id = cert.certification_id
+                    WHERE t.status = 'ACTIVE'
+                    ORDER BY t.task_id ASC
+                """)
             tasks = cursor.fetchall()
 
             result = []
             for t in tasks:
                 t_id = t["task_id"]
+                t_status = t.get("status") or "ACTIVE"
                 req_cert_id = t["required_certification_id"]
                 req_cert_name = t["required_certification_name"]
                 min_comp = t["minimum_competency"] or "BASIC"
                 min_exp = int(t["minimum_experience_months"] or 0)
                 exam_req = bool(t["exam_required"])
+                pos_count = int(t.get("positions_count") or 1)
+                assigned_cnt = assigned_counts_by_task.get(t_id, 0)
+                remaining_pos = max(0, pos_count - assigned_cnt)
 
                 # Check 1: Mandatory Certifications (support multi-certifications via task_certifications)
                 task_req_certs = task_certs_map.get(t_id, [])
@@ -1875,21 +1977,50 @@ def get_agent_tasks_with_eligibility(user_id):
 
                 has_cert = True
                 cert_pending = False
+                cert_rejected = False
                 missing_cert_names = []
+                certification_checks = []
                 for c_item in task_req_certs:
                     c_id = c_item["certification_id"]
                     c_name = c_item["certification_name"]
-                    if c_id not in active_certs:
+                    if c_id in active_certs:
+                        certification_checks.append({
+                            "certification_id": c_id,
+                            "certification_name": c_name,
+                            "status": "Verified",
+                        })
+                    else:
                         has_cert = False
                         missing_cert_names.append(c_name)
                         if c_id in pending_certs:
                             cert_pending = True
+                            c_stat = "Pending Verification"
+                        elif c_id in rejected_certs:
+                            cert_rejected = True
+                            c_stat = "Rejected"
+                        else:
+                            c_stat = "Missing"
+                        certification_checks.append({
+                            "certification_id": c_id,
+                            "certification_name": c_name,
+                            "status": c_stat,
+                        })
+
+                if not task_req_certs:
+                    certification_status = "Not Required"
+                elif has_cert:
+                    certification_status = "Verified"
+                elif cert_pending:
+                    certification_status = "Pending Verification"
+                elif cert_rejected:
+                    certification_status = "Rejected"
+                else:
+                    certification_status = "Missing"
 
                 # Check 2: Task Assessment Topics & Exams
                 req_exam_id = t.get("exam_id")
                 latest_res = latest_exam_results.get(req_exam_id) if req_exam_id else None
                 exam_score = float(latest_res["assessment_score"]) if latest_res and latest_res.get("assessment_score") is not None else None
-                exam_passed = bool(latest_res["passed"]) if latest_res and latest_res.get("passed") is not None else False
 
                 configured_topics = task_topics_map.get(t_id, [])
                 if not configured_topics and req_exam_id and exam_req:
@@ -1898,6 +2029,8 @@ def get_agent_tasks_with_eligibility(user_id):
                 required_topics_details = []
                 all_mandatory_topics_passed = True
                 has_attempt_limit_reached = False
+                any_topic_failed = False
+                any_topic_in_progress = False
 
                 if configured_topics:
                     for c_top in configured_topics:
@@ -1906,9 +2039,8 @@ def get_agent_tasks_with_eligibility(user_id):
                         top_passing = float(c_top["topic_passing_score"])
                         top_latest = latest_topic_results.get(top_id) if not is_reset else None
                         top_score = float(top_latest["score"]) if top_latest and top_latest.get("score") is not None else None
-                        # Authoritative latest attempt determines pass/fail against required threshold
                         top_passed = (
-                            bool(top_latest and top_latest.get("passed"))
+                            top_latest is not None
                             and not is_reset
                             and (top_score is not None and top_score >= top_passing)
                         )
@@ -1917,8 +2049,14 @@ def get_agent_tasks_with_eligibility(user_id):
                             top_status = "Passed"
                         elif top_latest and not top_passed:
                             top_status = "Failed"
+                            if is_mand:
+                                any_topic_failed = True
+                        elif top_id in in_progress_topic_ids:
+                            top_status = "In Progress"
+                            if is_mand:
+                                any_topic_in_progress = True
                         else:
-                            top_status = "Needed"
+                            top_status = "Not Started"
 
                         if is_mand and not top_passed:
                             all_mandatory_topics_passed = False
@@ -1966,24 +2104,35 @@ def get_agent_tasks_with_eligibility(user_id):
 
                 if not exam_req:
                     exam_status = "Not Required"
+                    assessment_status = "Not Required"
                 elif has_assessment:
                     exam_status = "Passed"
+                    assessment_status = "Passed"
                 elif configured_topics:
                     passed_count = sum(1 for top in required_topics_details if top["status"] == "Passed")
-                    failed_count = sum(1 for top in required_topics_details if top["status"] == "Failed")
                     if passed_count > 0:
                         exam_status = "Partially Completed"
-                    elif failed_count > 0:
+                    elif any_topic_failed:
                         exam_status = "Failed"
+                    elif any_topic_in_progress:
+                        exam_status = "In Progress"
                     else:
                         exam_status = "Assessment Needed"
+
+                    if any_topic_failed:
+                        assessment_status = "Failed"
+                    elif any_topic_in_progress:
+                        assessment_status = "In Progress"
+                    else:
+                        assessment_status = "Not Started"
                 elif latest_res:
                     exam_status = "Failed"
+                    assessment_status = "Failed"
                 else:
                     exam_status = "Not Started"
+                    assessment_status = "Not Started"
 
                 # Check 3: Competency / Deterministic Eligibility
-                # Mandatory eligibility is evaluated entirely via deterministic server-side business rules.
                 if not exam_req:
                     meets_comp = True
                 elif has_assessed:
@@ -1993,21 +2142,43 @@ def get_agent_tasks_with_eligibility(user_id):
 
                 # Check 4: Experience
                 meets_exp = agent_exp_months >= min_exp
+                experience_pending = (not meets_exp) and (exp_pending_cnt > 0)
+                experience_rejected = (not meets_exp) and (not experience_pending) and (exp_rejected_cnt > 0) and (exp_verified_cnt == 0)
+                if min_exp <= 0:
+                    experience_status = "Not Required"
+                elif meets_exp:
+                    experience_status = "Verified"
+                elif experience_pending:
+                    experience_status = "Pending Verification"
+                elif experience_rejected:
+                    experience_status = "Rejected"
+                else:
+                    experience_status = "Insufficient"
 
-                # Check 5: Application Status
+                # Check 5: Application Status & State Precedence
                 app = applications.get(t_id)
                 app_status = app["status"] if app else "Not Applied"
                 applied_at = app["applied_at"].isoformat() if app and hasattr(app["applied_at"], "isoformat") else (str(app["applied_at"]) if app else None)
+                conf_assignment = active_assignments_by_task.get(t_id)
+                has_confirmed_assignment = bool(conf_assignment and app_status == "Assigned")
 
-                # Determine State using precedence rules
                 can_apply = False
                 is_eligible = False
                 blocking_reason = None
 
-                if app_status == "Assigned":
+                if has_confirmed_assignment:
                     state = "Assigned"
+                elif app_status == "Assigned":
+                    # Prevent orphaned application status from masquerading as a confirmed assignment
+                    state = "Shortlisted"
                 elif app_status in ("Application Submitted", "Under Review", "Shortlisted", "Rejected", "Withdrawn"):
                     state = app_status
+                elif t_status != "ACTIVE":
+                    state = f"Task {t_status}"
+                    blocking_reason = f"Task is currently {t_status} and not accepting new applications."
+                elif remaining_pos <= 0:
+                    state = "No Positions Available"
+                    blocking_reason = "All required positions for this task have been filled."
                 elif t.get("application_deadline") and (
                     (datetime.strptime(str(t["application_deadline"]).split("T")[0], "%Y-%m-%d").date() if isinstance(t["application_deadline"], str) else t["application_deadline"]) < datetime.now().date()
                 ):
@@ -2044,22 +2215,13 @@ def get_agent_tasks_with_eligibility(user_id):
                     state = "Prerequisites Unmet"
                     blocking_reason = "Task requirements not met"
 
-                # Calculate structured payout string
                 pay_type = t.get("payment_type") or "Fixed Budget"
                 curr = t.get("currency") or "KES"
                 h_min = t.get("hourly_rate_min")
                 h_max = t.get("hourly_rate_max")
                 f_bud = t.get("fixed_budget")
-
-                if pay_type == "Hourly" and h_min is not None:
-                    if h_max and float(h_max) > float(h_min):
-                        payout_str = f"{curr} {float(h_min):,.0f} - {float(h_max):,.0f} / hr"
-                    else:
-                        payout_str = f"{curr} {float(h_min):,.0f} / hr"
-                elif f_bud is not None:
-                    payout_str = f"{curr} {float(f_bud):,.0f} (Fixed Budget)"
-                else:
-                    payout_str = f"{curr} 2,500 / hr"
+                comp_amt = t.get("compensation_amount")
+                payout_str = _format_task_payout(pay_type, curr, h_min, h_max, f_bud, comp_amt)
 
                 from backend.skills_and_docs import get_task_skills_map, compute_rule_based_task_match
                 task_skills_list = get_task_skills_map(cursor, [t_id]).get(t_id, [])
@@ -2076,16 +2238,46 @@ def get_agent_tasks_with_eligibility(user_id):
                     skill_names_for_match,
                 )
 
+                spec_payload = _hydrate_task_specification(serialize_sql_row({
+                    "employer_name": t.get("employer_name"),
+                    "role_purpose": t.get("role_purpose"),
+                    "intended_outcome": t.get("intended_outcome"),
+                    "target_stakeholders": t.get("target_stakeholders"),
+                    "responsibilities_json": t.get("responsibilities_json"),
+                    "deliverables_json": t.get("deliverables_json"),
+                    "skills_specification_json": t.get("skills_specification_json"),
+                    "tools_resources_json": t.get("tools_resources_json"),
+                    "working_hours": t.get("working_hours"),
+                    "start_date": t.get("start_date"),
+                    "work_conditions": t.get("work_conditions"),
+                    "compensation_amount": comp_amt,
+                    "payment_terms": t.get("payment_terms"),
+                    "payment_frequency": t.get("payment_frequency"),
+                }))
+
                 result.append({
                     "task_id": t_id,
                     "category_id": t.get("category_id"),
                     "title": t["task_name"],
+                    "task_name": t["task_name"],
+                    "employer_name": spec_payload.get("employer_name"),
                     "category": t["category_name"],
                     "description": t["description"],
+                    "role_purpose": spec_payload.get("role_purpose"),
+                    "intended_outcome": spec_payload.get("intended_outcome"),
+                    "target_stakeholders": spec_payload.get("target_stakeholders"),
+                    "responsibilities": spec_payload.get("responsibilities", []),
+                    "status": t_status,
                     "work_arrangement": t.get("work_arrangement") or "Remote",
                     "location": t.get("location"),
+                    "working_hours": spec_payload.get("working_hours"),
+                    "start_date": spec_payload.get("start_date"),
+                    "work_conditions": spec_payload.get("work_conditions"),
                     "deliverables": t.get("deliverables"),
+                    "deliverables_structured": spec_payload.get("deliverables_structured", []),
                     "required_skills": t.get("required_skills"),
+                    "skills_specification": spec_payload.get("skills_specification", {"mandatory": [], "preferred": []}),
+                    "tools_and_resources": spec_payload.get("tools_and_resources", []),
                     "task_skills": task_skills_list,
                     "relevance_match": relevance_match,
                     "payment_type": pay_type,
@@ -2093,7 +2285,12 @@ def get_agent_tasks_with_eligibility(user_id):
                     "hourly_rate_min": float(h_min) if h_min is not None else None,
                     "hourly_rate_max": float(h_max) if h_max is not None else None,
                     "fixed_budget": float(f_bud) if f_bud is not None else None,
-                    "positions_count": int(t.get("positions_count") or 1),
+                    "compensation_amount": spec_payload.get("compensation_amount"),
+                    "payment_terms": spec_payload.get("payment_terms"),
+                    "payment_frequency": spec_payload.get("payment_frequency"),
+                    "positions_count": pos_count,
+                    "assigned_count": assigned_cnt,
+                    "remaining_positions": remaining_pos,
                     "application_deadline": str(t.get("application_deadline")) if t.get("application_deadline") else None,
                     "expected_duration": t.get("expected_duration"),
                     "exam_id": req_exam_id,
@@ -2116,13 +2313,31 @@ def get_agent_tasks_with_eligibility(user_id):
                     "is_eligible": is_eligible,
                     "can_apply": can_apply,
                     "blocking_reason": blocking_reason,
-                    "application_status": app_status,
+                    "application_id": app["application_id"] if app else None,
+                    "application_status": ("Shortlisted" if (app_status == "Assigned" and not has_confirmed_assignment) else app_status),
                     "applied_at": applied_at,
+                    "has_confirmed_assignment": has_confirmed_assignment,
+                    "assignment_id": conf_assignment["assignment_id"] if has_confirmed_assignment else None,
+                    "assignment_status": conf_assignment["assignment_status"] if has_confirmed_assignment else None,
+                    "assigned_at": (
+                        conf_assignment["assigned_at"].isoformat()
+                        if has_confirmed_assignment and hasattr(conf_assignment.get("assigned_at"), "isoformat")
+                        else (str(conf_assignment.get("assigned_at")) if has_confirmed_assignment and conf_assignment.get("assigned_at") else None)
+                    ),
                     "prerequisites": {
                         "certification_met": has_cert,
+                        "certification_status": certification_status,
+                        "certification_pending": cert_pending,
+                        "certification_rejected": cert_rejected,
+                        "certification_checks": certification_checks,
                         "assessment_met": has_assessment,
+                        "assessment_status": assessment_status,
                         "competency_met": meets_comp,
                         "experience_met": meets_exp,
+                        "experience_status": experience_status,
+                        "experience_pending": experience_pending,
+                        "experience_rejected": experience_rejected,
+                        "agent_experience_months": agent_exp_months,
                         "evaluation_decision": agent_decision
                     }
                 })
@@ -2554,10 +2769,10 @@ def verify_otp(email, code):
 # =====================================================================
 
 def serialize_sql_value(val):
-    """Serialize MySQL Decimal, datetime, and timedelta values safely for JSON."""
+    """Serialize MySQL Decimal, datetime, date, and timedelta values safely for JSON."""
     if isinstance(val, Decimal):
         return float(val)
-    if isinstance(val, (datetime, timedelta)):
+    if isinstance(val, (datetime, date, timedelta)):
         return val.isoformat() if hasattr(val, "isoformat") else str(val)
     return val
 
@@ -2657,6 +2872,7 @@ def get_admin_agents():
                     u.full_name,
                     u.email,
                     a.phone,
+                    a.location,
                     a.education,
                     a.experience_months,
                     a.availability_status,
@@ -2672,7 +2888,19 @@ def get_admin_agents():
                     (SELECT COUNT(*) FROM agent_certifications WHERE agent_id = a.agent_id AND status = 'VERIFIED') AS verified_certifications_count,
                     (SELECT COUNT(*) FROM agent_experience WHERE agent_id = a.agent_id AND verification_status = 'VERIFIED') AS verified_experiences_count,
                     (SELECT COUNT(*) FROM agent_certifications WHERE agent_id = a.agent_id) AS total_certifications_count,
-                    (SELECT COUNT(*) FROM agent_experience WHERE agent_id = a.agent_id) AS total_experiences_count
+                    (SELECT COUNT(*) FROM agent_experience WHERE agent_id = a.agent_id) AS total_experiences_count,
+                    (
+                        SELECT COUNT(DISTINCT atr.topic_id)
+                        FROM agent_topic_results atr
+                        JOIN assessment_topics top ON atr.topic_id = top.topic_id
+                        WHERE atr.agent_id = a.agent_id AND atr.passed = 1 AND top.status = 'ACTIVE'
+                    ) AS passed_topics_count,
+                    (
+                        SELECT COUNT(DISTINCT atr.topic_id)
+                        FROM agent_topic_results atr
+                        JOIN assessment_topics top ON atr.topic_id = top.topic_id
+                        WHERE atr.agent_id = a.agent_id AND top.status = 'ACTIVE'
+                    ) AS attempted_topics_count
                 FROM agents a
                 JOIN users u ON a.user_id = u.user_id
                 LEFT JOIN (
@@ -2688,6 +2916,9 @@ def get_admin_agents():
                 ORDER BY a.agent_id ASC
             """)
             rows = cursor.fetchall()
+            past_summary_map = _get_agents_past_tasks_summary(
+                cursor, [r["agent_id"] for r in rows]
+            )
             agents = []
             for r in rows:
                 row = serialize_sql_row(r)
@@ -2696,6 +2927,11 @@ def get_admin_agents():
                     row["confidence_percent"] = round(c * 100.0 if c <= 1.0 else c, 1)
                 else:
                     row["confidence_percent"] = None
+                hist = past_summary_map.get(row["agent_id"], {})
+                row["past_tasks_count"] = hist.get("past_tasks_count", 0)
+                row["rated_tasks_count"] = hist.get("rated_tasks_count", 0)
+                row["average_rating"] = hist.get("average_rating")
+                row["active_assignments_count"] = hist.get("active_assignments_count", 0)
                 agents.append(row)
             return agents
     except Exception as e:
@@ -2719,20 +2955,34 @@ def get_admin_tasks():
                     t.category_id,
                     c.category_name,
                     t.task_name,
+                    t.employer_name,
                     t.description,
+                    t.role_purpose,
+                    t.intended_outcome,
+                    t.target_stakeholders,
+                    t.responsibilities_json,
                     t.status,
                     t.work_arrangement,
                     t.location,
+                    t.working_hours,
                     t.deliverables,
+                    t.deliverables_json,
                     t.required_skills,
+                    t.skills_specification_json,
+                    t.tools_resources_json,
                     t.payment_type,
                     t.currency,
                     t.hourly_rate_min,
                     t.hourly_rate_max,
                     t.fixed_budget,
+                    t.compensation_amount,
+                    t.payment_terms,
+                    t.payment_frequency,
                     t.positions_count,
                     t.application_deadline,
                     t.expected_duration,
+                    t.start_date,
+                    t.work_conditions,
                     t.exam_id,
                     e.exam_name,
                     e.passing_score,
@@ -2775,7 +3025,11 @@ def get_admin_tasks():
                     certs_by_task.setdefault(cr["task_id"], []).append(serialize_sql_row(cr))
 
                 cursor.execute("""
-                    SELECT tat.task_id, tat.topic_id, tat.is_mandatory, top.topic_name, top.passing_score
+                    SELECT tat.task_id, tat.topic_id, tat.is_mandatory,
+                           COALESCE(tat.passing_score, top.passing_score) AS passing_score,
+                           tat.passing_score AS custom_passing_score,
+                           top.passing_score AS default_passing_score,
+                           top.topic_name
                     FROM task_assessment_topics tat
                     JOIN assessment_topics top ON tat.topic_id = top.topic_id
                     WHERE top.status = 'ACTIVE'
@@ -2787,6 +3041,15 @@ def get_admin_tasks():
             tasks = []
             for r in raw_tasks:
                 item = serialize_sql_row(r)
+                _hydrate_task_specification(item)
+                item["payout"] = _format_task_payout(
+                    item.get("payment_type"),
+                    item.get("currency"),
+                    item.get("hourly_rate_min"),
+                    item.get("hourly_rate_max"),
+                    item.get("fixed_budget"),
+                    item.get("compensation_amount"),
+                )
                 tid = item["task_id"]
                 pos = int(item.get("positions_count") or 1)
                 assigned = int(item.get("assigned_count") or 0)
@@ -2902,20 +3165,34 @@ def get_admin_task_detail(task_id):
                     t.category_id,
                     c.category_name,
                     t.task_name,
+                    t.employer_name,
                     t.description,
+                    t.role_purpose,
+                    t.intended_outcome,
+                    t.target_stakeholders,
+                    t.responsibilities_json,
                     t.status,
                     t.work_arrangement,
                     t.location,
+                    t.working_hours,
                     t.deliverables,
+                    t.deliverables_json,
                     t.required_skills,
+                    t.skills_specification_json,
+                    t.tools_resources_json,
                     t.payment_type,
                     t.currency,
                     t.hourly_rate_min,
                     t.hourly_rate_max,
                     t.fixed_budget,
+                    t.compensation_amount,
+                    t.payment_terms,
+                    t.payment_frequency,
                     t.positions_count,
                     t.application_deadline,
                     t.expected_duration,
+                    t.start_date,
+                    t.work_conditions,
                     t.exam_id,
                     e.exam_name,
                     e.passing_score,
@@ -2930,7 +3207,8 @@ def get_admin_task_detail(task_id):
                     sk.skill_name,
                     tr.minimum_skill_score,
                     tr.exam_required,
-                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id) AS application_count
+                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id) AS application_count,
+                    (SELECT COUNT(*) FROM task_applications ta WHERE ta.task_id = t.task_id AND ta.status = 'Assigned') AS assigned_count
                 FROM tasks t
                 JOIN categories c ON t.category_id = c.category_id
                 LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
@@ -2945,6 +3223,20 @@ def get_admin_task_detail(task_id):
                 return None
 
             task_data = serialize_sql_row(row)
+            _hydrate_task_specification(task_data)
+            pos_cnt = int(task_data.get("positions_count") or 1)
+            asg_cnt = int(task_data.get("assigned_count") or 0)
+            task_data["positions_count"] = pos_cnt
+            task_data["assigned_count"] = asg_cnt
+            task_data["remaining_positions"] = max(0, pos_cnt - asg_cnt)
+            task_data["payout"] = _format_task_payout(
+                task_data.get("payment_type"),
+                task_data.get("currency"),
+                task_data.get("hourly_rate_min"),
+                task_data.get("hourly_rate_max"),
+                task_data.get("fixed_budget"),
+                task_data.get("compensation_amount"),
+            )
 
             # Query multi-selected certifications
             try:
@@ -2978,18 +3270,35 @@ def get_admin_task_detail(task_id):
             # Query multi-selected assessment topics
             try:
                 cursor.execute("""
-                    SELECT tat.topic_id, top.topic_name, top.description, top.passing_score, top.estimated_minutes
+                    SELECT tat.topic_id, tat.is_mandatory,
+                           COALESCE(tat.passing_score, top.passing_score) AS passing_score,
+                           tat.passing_score AS custom_passing_score,
+                           top.passing_score AS default_passing_score,
+                           top.topic_name, top.description, top.estimated_minutes
                     FROM task_assessment_topics tat
                     JOIN assessment_topics top ON tat.topic_id = top.topic_id
                     WHERE tat.task_id = %s
+                    ORDER BY tat.topic_id ASC
                 """, (task_id,))
                 topic_rows = cursor.fetchall()
                 task_data["required_topic_ids"] = [r["topic_id"] for r in topic_rows]
                 task_data["topics"] = [serialize_sql_row(r) for r in topic_rows]
+                task_data["required_topics_config"] = [
+                    {
+                        "topic_id": r["topic_id"],
+                        "topic_name": r["topic_name"],
+                        "is_mandatory": bool(r["is_mandatory"]),
+                        "passing_score": float(r["passing_score"]) if r.get("passing_score") is not None else 70.0,
+                        "custom_passing_score": float(r["custom_passing_score"]) if r.get("custom_passing_score") is not None else None,
+                        "default_passing_score": float(r["default_passing_score"]) if r.get("default_passing_score") is not None else 70.0,
+                    }
+                    for r in topic_rows
+                ]
             except Exception as e:
                 logger.warning(f"Could not load task_assessment_topics for detail: {e}")
                 task_data["required_topic_ids"] = []
                 task_data["topics"] = []
+                task_data["required_topics_config"] = []
 
             try:
                 from backend.skills_and_docs import get_task_skills_map
@@ -3012,12 +3321,721 @@ def get_admin_task_detail(task_id):
         conn.close()
 
 
-def _validate_task_payload(task_data, cursor=None):
+def _parse_json_field(raw_val, default):
+    """Safely decode a MySQL JSON column value or JSON string."""
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, (list, dict)):
+        return raw_val
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return default
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, type(default)):
+                return parsed
+        except Exception:
+            pass
+    return default
+
+
+def _normalize_string_list(raw_items, max_len=300):
+    """Normalize a list (or newline-separated string) of items, deduplicating cleanly."""
+    if raw_items is None:
+        return []
+    if isinstance(raw_items, str):
+        items = [line.lstrip("-•* ").strip() for line in raw_items.splitlines()]
+    elif isinstance(raw_items, list):
+        items = [str(item).strip() for item in raw_items]
+    else:
+        return []
+
+    seen = set()
+    cleaned = []
+    for text in items:
+        if not text:
+            continue
+        clipped = text[:max_len]
+        key = clipped.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(clipped)
+    return cleaned
+
+
+def _normalize_deliverables_list(raw_items):
+    """Normalize structured task deliverables without forcing numeric targets on every entry."""
+    if raw_items is None:
+        return []
+    if isinstance(raw_items, str):
+        s = raw_items.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            raw_items = parsed if isinstance(parsed, list) else s.splitlines()
+        except Exception:
+            raw_items = s.splitlines()
+    if not isinstance(raw_items, list):
+        return []
+
+    normalized = []
+    for item in raw_items:
+        if isinstance(item, str):
+            desc = item.lstrip("-•* ").strip()[:400]
+            if desc:
+                normalized.append({
+                    "description": desc,
+                    "target_quantity": None,
+                    "measurement_unit": None,
+                    "reporting_period": None,
+                    "notes": None,
+                })
+            continue
+        if not isinstance(item, dict):
+            continue
+        desc = str(item.get("description") or "").strip()[:400]
+        if not desc:
+            continue
+        raw_qty = item.get("target_quantity")
+        qty = None
+        if raw_qty not in (None, ""):
+            try:
+                num = float(raw_qty)
+                if num < 0:
+                    raise ValueError("Deliverable target quantity cannot be negative.")
+                qty = int(num) if num.is_integer() else round(num, 2)
+            except ValueError as ve:
+                if "negative" in str(ve):
+                    raise
+                raise ValueError(f"Deliverable '{desc}' has an invalid target quantity.")
+        unit = str(item.get("measurement_unit") or "").strip()[:80] or None
+        period = str(item.get("reporting_period") or "").strip()[:80] or None
+        notes = str(item.get("notes") or "").strip()[:400] or None
+        normalized.append({
+            "description": desc,
+            "target_quantity": qty,
+            "measurement_unit": unit,
+            "reporting_period": period,
+            "notes": notes,
+        })
+    return normalized
+
+
+def _normalize_skills_specification(raw_spec):
+    """Normalize task skills into {mandatory: [...], preferred: [...]} without duplicates."""
+    if raw_spec is None:
+        return {"mandatory": [], "preferred": []}
+    if isinstance(raw_spec, str):
+        raw_spec = _parse_json_field(raw_spec, {})
+
+    mandatory_raw = []
+    preferred_raw = []
+    if isinstance(raw_spec, dict):
+        mandatory_raw = raw_spec.get("mandatory") or []
+        preferred_raw = raw_spec.get("preferred") or []
+    elif isinstance(raw_spec, list):
+        for entry in raw_spec:
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("skill_name") or "").strip()
+                if name:
+                    if entry.get("is_mandatory", True):
+                        mandatory_raw.append(name)
+                    else:
+                        preferred_raw.append(name)
+            elif isinstance(entry, str) and entry.strip():
+                mandatory_raw.append(entry.strip())
+
+    mandatory = _normalize_string_list(mandatory_raw, max_len=120)
+    mandatory_keys = {m.lower() for m in mandatory}
+    preferred = [
+        p for p in _normalize_string_list(preferred_raw, max_len=120)
+        if p.lower() not in mandatory_keys
+    ]
+    return {"mandatory": mandatory, "preferred": preferred}
+
+
+def _format_deliverables_text(deliverables_list):
+    """Build readable bullet text from structured deliverables to keep legacy field aligned."""
+    lines = []
+    for d in deliverables_list or []:
+        desc = d.get("description")
+        if not desc:
+            continue
+        target_bits = []
+        if d.get("target_quantity") is not None:
+            target_bits.append(str(d["target_quantity"]))
+        if d.get("measurement_unit"):
+            target_bits.append(d["measurement_unit"])
+        if d.get("reporting_period"):
+            target_bits.append(d["reporting_period"])
+        suffix = f" ({' '.join(target_bits)})" if target_bits else ""
+        lines.append(f"- {desc}{suffix}")
+    return "\n".join(lines) or None
+
+
+def _format_task_payout(payment_type, currency, hourly_rate_min, hourly_rate_max, fixed_budget, compensation_amount=None):
+    """Format compensation transparently without inventing fallback amounts."""
+    curr = (currency or "KES").strip().upper()[:10]
+    p_type = (payment_type or "Fixed Budget").strip()
+
+    if p_type == "Hourly" and hourly_rate_min is not None:
+        h_min = float(hourly_rate_min)
+        h_max = float(hourly_rate_max) if hourly_rate_max is not None else None
+        if h_max and h_max > h_min:
+            return f"{curr} {h_min:,.0f} - {h_max:,.0f} / hr"
+        return f"{curr} {h_min:,.0f} / hr"
+
+    if p_type == "Daily":
+        amt = compensation_amount if compensation_amount is not None else fixed_budget
+        if amt is not None:
+            return f"{curr} {float(amt):,.0f} / day"
+        return None
+
+    if p_type == "Task-Based":
+        amt = compensation_amount if compensation_amount is not None else fixed_budget
+        if amt is not None:
+            return f"{curr} {float(amt):,.0f} / task"
+        return None
+
+    amt = fixed_budget if fixed_budget is not None else compensation_amount
+    if amt is not None:
+        return f"{curr} {float(amt):,.0f} (Fixed Budget)"
+    return None
+
+
+def _hydrate_task_specification(row_dict):
+    """Hydrate structured JSON columns onto a serialized task dictionary cleanly."""
+    if not isinstance(row_dict, dict):
+        return row_dict
+
+    raw_resp = row_dict.pop("responsibilities_json", None)
+    raw_deliv = row_dict.pop("deliverables_json", None)
+    raw_skills = row_dict.pop("skills_specification_json", None)
+    raw_tools = row_dict.pop("tools_resources_json", None)
+
+    row_dict["responsibilities"] = _normalize_string_list(_parse_json_field(raw_resp, []))
+    row_dict["deliverables_structured"] = _normalize_deliverables_list(_parse_json_field(raw_deliv, []))
+
+    parsed_skills = _normalize_skills_specification(_parse_json_field(raw_skills, {"mandatory": [], "preferred": []}))
+    row_dict["skills_specification"] = parsed_skills
+    row_dict["tools_and_resources"] = _normalize_string_list(_parse_json_field(raw_tools, []), max_len=150)
+
+    if row_dict.get("compensation_amount") is not None:
+        try:
+            row_dict["compensation_amount"] = float(row_dict["compensation_amount"])
+        except Exception:
+            pass
+    if row_dict.get("start_date") is not None:
+        sd = row_dict["start_date"]
+        row_dict["start_date"] = sd.isoformat()[:10] if hasattr(sd, "isoformat") else str(sd).split("T")[0]
+    return row_dict
+
+
+class EligibilityViolationError(ValueError):
+    """Raised when deterministic Stage 1 eligibility checks block an operation."""
+
+    def __init__(self, message, unmet_requirements=None, eligibility=None):
+        super().__init__(message)
+        self.unmet_requirements = unmet_requirements or []
+        self.eligibility = eligibility or {}
+
+
+def _compute_verified_experience_months(cursor, agent_id, cached_experience_months=0):
+    """
+    Compute verified work-experience months from VERIFIED `agent_experience` rows
+    using interval merging to prevent double-counting overlapping tenures.
+    Falls back to cached `agents.experience_months` only when the agent has no
+    `agent_experience` records at all (legacy seeded test fixtures).
+    """
+    cursor.execute("SELECT COUNT(*) AS cnt FROM agent_experience WHERE agent_id = %s", (agent_id,))
+    total_rows = int((cursor.fetchone() or {}).get("cnt") or 0)
+    if total_rows == 0:
+        return int(cached_experience_months or 0)
+
+    cursor.execute(
+        """
+        SELECT start_date, end_date, is_current
+        FROM agent_experience
+        WHERE agent_id = %s AND verification_status = 'VERIFIED'
+        ORDER BY start_date ASC
+        """,
+        (agent_id,),
+    )
+    rows = cursor.fetchall()
+    today = datetime.now().date()
+    intervals = []
+    for r in rows:
+        start = r["start_date"]
+        if isinstance(start, str):
+            start = datetime.strptime(start, "%Y-%m-%d").date()
+        end = r["end_date"]
+        if r["is_current"] or not end:
+            end = today
+        elif isinstance(end, str):
+            end = datetime.strptime(end, "%Y-%m-%d").date()
+        if start and end and start <= end:
+            intervals.append((start, end))
+
+    if not intervals:
+        return 0
+
+    intervals.sort(key=lambda x: (x[0], x[1]))
+    merged = []
+    for start, end in intervals:
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+
+    total = 0
+    for start, end in merged:
+        months = (end.year - start.year) * 12 + (end.month - start.month)
+        total += max(1, months)
+    return total
+
+
+def _build_task_spec_snapshot(cursor, task_id):
+    """Capture an immutable JSON-safe snapshot of a task's original specification."""
+    cursor.execute(
+        """
+        SELECT
+            t.task_id, t.category_id, c.category_name, t.task_name, t.employer_name,
+            t.description, t.role_purpose, t.intended_outcome, t.target_stakeholders,
+            t.responsibilities_json, t.status, t.work_arrangement, t.location,
+            t.working_hours, t.deliverables, t.deliverables_json, t.required_skills,
+            t.skills_specification_json, t.tools_resources_json, t.payment_type,
+            t.currency, t.hourly_rate_min, t.hourly_rate_max, t.fixed_budget,
+            t.compensation_amount, t.payment_terms, t.payment_frequency,
+            t.positions_count, t.application_deadline, t.expected_duration,
+            t.start_date, t.work_conditions, t.exam_id,
+            tr.minimum_competency, tr.minimum_experience_months,
+            tr.required_certification_id, tr.exam_required,
+            cert.certification_name AS required_certification_name
+        FROM tasks t
+        JOIN categories c ON t.category_id = c.category_id
+        LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
+        LEFT JOIN certifications cert ON tr.required_certification_id = cert.certification_id
+        WHERE t.task_id = %s
+        LIMIT 1
+        """,
+        (task_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return {}
+
+    row_ser = _hydrate_task_specification(serialize_sql_row(row))
+    pay_type = row_ser.get("payment_type") or "Fixed Budget"
+    curr = row_ser.get("currency") or "KES"
+    payout_str = _format_task_payout(
+        pay_type,
+        curr,
+        row_ser.get("hourly_rate_min"),
+        row_ser.get("hourly_rate_max"),
+        row_ser.get("fixed_budget"),
+        row_ser.get("compensation_amount"),
+    )
+
+    cursor.execute(
+        """
+        SELECT tc.certification_id, c.certification_name
+        FROM task_certifications tc
+        JOIN certifications c ON tc.certification_id = c.certification_id
+        WHERE tc.task_id = %s AND tc.is_mandatory = 1
+        ORDER BY tc.certification_id
+        """,
+        (task_id,),
+    )
+    req_certs = [serialize_sql_row(r) for r in cursor.fetchall()]
+    if not req_certs and row_ser.get("required_certification_id"):
+        req_certs = [{
+            "certification_id": row_ser["required_certification_id"],
+            "certification_name": row_ser.get("required_certification_name"),
+        }]
+
+    cursor.execute(
+        """
+        SELECT tat.topic_id, tat.is_mandatory, top.topic_name,
+               COALESCE(tat.passing_score, top.passing_score) AS passing_score,
+               top.estimated_minutes
+        FROM task_assessment_topics tat
+        JOIN assessment_topics top ON tat.topic_id = top.topic_id
+        WHERE tat.task_id = %s AND top.status = 'ACTIVE'
+        ORDER BY tat.topic_id
+        """,
+        (task_id,),
+    )
+    req_topics = [serialize_sql_row(r) for r in cursor.fetchall()]
+
+    from backend.skills_and_docs import get_task_skills_map
+    task_skills = get_task_skills_map(cursor, [task_id]).get(task_id, [])
+
+    return {
+        "task_id": row_ser["task_id"],
+        "category_id": row_ser.get("category_id"),
+        "task_name": row_ser["task_name"],
+        "title": row_ser["task_name"],
+        "employer_name": row_ser.get("employer_name"),
+        "category": row_ser.get("category_name"),
+        "category_name": row_ser.get("category_name"),
+        "description": row_ser.get("description"),
+        "role_purpose": row_ser.get("role_purpose"),
+        "intended_outcome": row_ser.get("intended_outcome"),
+        "target_stakeholders": row_ser.get("target_stakeholders"),
+        "responsibilities": row_ser.get("responsibilities", []),
+        "deliverables": row_ser.get("deliverables"),
+        "deliverables_structured": row_ser.get("deliverables_structured", []),
+        "required_skills": row_ser.get("required_skills"),
+        "skills_specification": row_ser.get("skills_specification", {"mandatory": [], "preferred": []}),
+        "task_skills": task_skills,
+        "tools_and_resources": row_ser.get("tools_and_resources", []),
+        "work_arrangement": row_ser.get("work_arrangement") or "Remote",
+        "location": row_ser.get("location"),
+        "working_hours": row_ser.get("working_hours"),
+        "expected_duration": row_ser.get("expected_duration"),
+        "start_date": row_ser.get("start_date"),
+        "application_deadline": row_ser.get("application_deadline"),
+        "work_conditions": row_ser.get("work_conditions"),
+        "payment_type": pay_type,
+        "currency": curr,
+        "hourly_rate_min": float(row_ser["hourly_rate_min"]) if row_ser.get("hourly_rate_min") is not None else None,
+        "hourly_rate_max": float(row_ser["hourly_rate_max"]) if row_ser.get("hourly_rate_max") is not None else None,
+        "fixed_budget": float(row_ser["fixed_budget"]) if row_ser.get("fixed_budget") is not None else None,
+        "compensation_amount": row_ser.get("compensation_amount"),
+        "payout": payout_str,
+        "payment_terms": row_ser.get("payment_terms"),
+        "payment_frequency": row_ser.get("payment_frequency"),
+        "positions_count": int(row_ser.get("positions_count") or 1),
+        "minimum_experience_months": int(row_ser.get("minimum_experience_months") or 0),
+        "exam_required": bool(row_ser.get("exam_required")),
+        "required_certifications": req_certs,
+        "required_topics": req_topics,
+    }
+
+
+def evaluate_agent_task_eligibility(cursor, agent_id, user_id, task_id):
+    """
+    Single authoritative Stage 1 deterministic eligibility evaluator used before
+    formal assignment (and shared with applicant evaluation).
+    Evaluates:
+      1. Active agent account status
+      2. Verified work-experience tenure >= task minimum_experience_months
+      3. All mandatory certifications verified and unexpired (both task_certifications & legacy required_certification_id)
+      4. All mandatory task assessment topics passed at or above per-task passing_score
+         (or exam_results fallback when no topics configured), respecting assessment resets
+         and excluding unsubmitted/draft/invalidated attempts.
+    """
+    cursor.execute(
+        "SELECT agent_id, experience_months, status FROM agents WHERE agent_id = %s LIMIT 1",
+        (agent_id,),
+    )
+    agent = cursor.fetchone()
+    if not agent:
+        raise ValueError(f"Agent {agent_id} not found.")
+
+    cursor.execute(
+        """
+        SELECT t.task_id, t.task_name, t.status, t.exam_id,
+               e.passing_score AS exam_passing_score,
+               tr.minimum_experience_months, tr.required_certification_id, tr.exam_required,
+               c.certification_name AS legacy_cert_name
+        FROM tasks t
+        LEFT JOIN task_requirements tr ON t.task_id = tr.task_id
+        LEFT JOIN exams e ON t.exam_id = e.exam_id
+        LEFT JOIN certifications c ON tr.required_certification_id = c.certification_id
+        WHERE t.task_id = %s
+        LIMIT 1
+        """,
+        (task_id,),
+    )
+    task = cursor.fetchone()
+    if not task:
+        raise ValueError(f"Task {task_id} not found.")
+
+    unmet_requirements = []
+
+    # 1. Active account status
+    agent_status = agent.get("status") or "ACTIVE"
+    account_active = agent_status == "ACTIVE"
+    if not account_active:
+        unmet_requirements.append(f"Agent account is '{agent_status}' (must be ACTIVE).")
+
+    # 2. Verified Experience
+    min_exp = int(task.get("minimum_experience_months") or 0)
+    agent_exp = _compute_verified_experience_months(cursor, agent_id, agent.get("experience_months") or 0)
+    experience_met = agent_exp >= min_exp
+    if not experience_met:
+        unmet_requirements.append(
+            f"Verified work experience is {agent_exp} month(s); task requires at least {min_exp} month(s)."
+        )
+
+    # 3. Mandatory Certifications (task_certifications + legacy task_requirements.required_certification_id)
+    cursor.execute(
+        """
+        SELECT tc.certification_id, c.certification_name
+        FROM task_certifications tc
+        JOIN certifications c ON tc.certification_id = c.certification_id
+        WHERE tc.task_id = %s AND tc.is_mandatory = 1
+        ORDER BY tc.certification_id
+        """,
+        (task_id,),
+    )
+    req_certs = list(cursor.fetchall())
+    req_cert_ids = {r["certification_id"] for r in req_certs}
+    if task.get("required_certification_id") and task["required_certification_id"] not in req_cert_ids:
+        req_certs.append({
+            "certification_id": task["required_certification_id"],
+            "certification_name": task.get("legacy_cert_name") or f"Certification #{task['required_certification_id']}",
+        })
+        req_cert_ids.add(task["required_certification_id"])
+
+    cursor.execute(
+        """
+        SELECT ac.certification_id, c.certification_name, ac.status, ac.expiry_date
+        FROM agent_certifications ac
+        JOIN certifications c ON ac.certification_id = c.certification_id
+        WHERE ac.agent_id = %s AND ac.status IN ('ACTIVE', 'VERIFIED')
+          AND (ac.expiry_date IS NULL OR ac.expiry_date >= CURDATE())
+        """,
+        (agent_id,),
+    )
+    active_cert_rows = cursor.fetchall()
+    active_cert_ids = {r["certification_id"] for r in active_cert_rows}
+
+    cursor.execute(
+        "SELECT certification_id, status FROM agent_certifications WHERE agent_id = %s",
+        (agent_id,),
+    )
+    all_agent_cert_statuses = {}
+    for cr in cursor.fetchall():
+        all_agent_cert_statuses.setdefault(cr["certification_id"], []).append(cr["status"])
+
+    certification_checks = []
+    missing_certifications = []
+    certification_met = True
+    for rc in req_certs:
+        cid = rc["certification_id"]
+        cname = rc["certification_name"]
+        if cid in active_cert_ids:
+            certification_checks.append({
+                "certification_id": cid,
+                "certification_name": cname,
+                "status": "Verified",
+            })
+        else:
+            certification_met = False
+            missing_certifications.append(cname)
+            statuses_for_cert = all_agent_cert_statuses.get(cid, [])
+            if "PENDING" in statuses_for_cert:
+                c_stat = "Pending Verification"
+                unmet_requirements.append(f"Required certification '{cname}' is pending verification.")
+            elif "REJECTED" in statuses_for_cert:
+                c_stat = "Rejected"
+                unmet_requirements.append(f"Required certification '{cname}' was rejected and is not verified.")
+            elif any(s in ("ACTIVE", "VERIFIED") for s in statuses_for_cert):
+                c_stat = "Expired"
+                unmet_requirements.append(f"Required certification '{cname}' has expired.")
+            else:
+                c_stat = "Missing"
+                unmet_requirements.append(f"Missing verified mandatory certification: '{cname}'.")
+            certification_checks.append({
+                "certification_id": cid,
+                "certification_name": cname,
+                "status": c_stat,
+            })
+
+    # 4. Mandatory Assessments
+    cursor.execute(
+        """
+        SELECT log_id, created_at FROM audit_logs
+        WHERE user_id = %s AND action = 'ASSESSMENT_RESET_REQUESTED'
+        ORDER BY log_id DESC LIMIT 1
+        """,
+        (user_id,),
+    )
+    reset_row = cursor.fetchone()
+    reset_log_id = reset_row["log_id"] if reset_row else None
+    reset_time = reset_row["created_at"] if reset_row else None
+
+    cursor.execute(
+        """
+        SELECT log_id FROM audit_logs
+        WHERE user_id = %s AND action = 'ASSESSMENT_COMPLETED'
+        ORDER BY log_id DESC LIMIT 1
+        """,
+        (user_id,),
+    )
+    completed_row = cursor.fetchone()
+    completed_log_id = completed_row["log_id"] if completed_row else None
+    is_reset = bool(reset_log_id and (not completed_log_id or reset_log_id > completed_log_id))
+
+    exam_req = bool(task.get("exam_required"))
+    required_topics_summary = []
+    assessment_met = True
+
+    if exam_req:
+        cursor.execute(
+            """
+            SELECT tat.topic_id, tat.is_mandatory, top.topic_name,
+                   COALESCE(tat.passing_score, top.passing_score) AS passing_score
+            FROM task_assessment_topics tat
+            JOIN assessment_topics top ON tat.topic_id = top.topic_id
+            WHERE tat.task_id = %s AND top.status = 'ACTIVE'
+            ORDER BY tat.topic_id
+            """,
+            (task_id,),
+        )
+        configured_topics = cursor.fetchall()
+        if not configured_topics and task.get("exam_id"):
+            cursor.execute(
+                """
+                SELECT DISTINCT eq.topic_id, 1 AS is_mandatory, top.topic_name, top.passing_score
+                FROM exam_questions eq
+                JOIN assessment_topics top ON eq.topic_id = top.topic_id
+                WHERE eq.exam_id = %s AND top.status = 'ACTIVE'
+                ORDER BY eq.topic_id
+                """,
+                (task["exam_id"],),
+            )
+            configured_topics = cursor.fetchall()
+
+        if configured_topics:
+            topic_ids = [r["topic_id"] for r in configured_topics]
+            placeholders = ",".join(["%s"] * len(topic_ids))
+            valid_topic_results = {}
+            if not is_reset:
+                cursor.execute(
+                    f"""
+                    SELECT atr.topic_id, atr.score, atr.passed, atr.completed_at, atr.attempt_id
+                    FROM agent_topic_results atr
+                    LEFT JOIN assessment_attempts att ON atr.attempt_id = att.attempt_id
+                    WHERE atr.agent_id = %s
+                      AND atr.topic_id IN ({placeholders})
+                      AND (att.status IS NULL OR att.status = 'SUBMITTED')
+                      AND (%s IS NULL OR atr.completed_at >= %s)
+                    ORDER BY atr.completed_at DESC, atr.result_id DESC
+                    """,
+                    [agent_id] + topic_ids + [reset_time, reset_time],
+                )
+                for tr in cursor.fetchall():
+                    if tr["topic_id"] not in valid_topic_results:
+                        valid_topic_results[tr["topic_id"]] = tr
+
+            any_mandatory = False
+            for ct in configured_topics:
+                tid = ct["topic_id"]
+                tname = ct["topic_name"]
+                is_mand = bool(ct.get("is_mandatory", True))
+                if is_mand:
+                    any_mandatory = True
+                threshold = float(ct["passing_score"])
+                tr = valid_topic_results.get(tid) if not is_reset else None
+                score = float(tr["score"]) if tr and tr.get("score") is not None else None
+                passed = bool(tr and not is_reset and score is not None and score >= threshold)
+                required_topics_summary.append({
+                    "topic_id": tid,
+                    "topic_name": tname,
+                    "is_mandatory": is_mand,
+                    "passing_score": threshold,
+                    "score": score,
+                    "passed": passed,
+                    "completed_at": (
+                        tr["completed_at"].isoformat()
+                        if tr and hasattr(tr.get("completed_at"), "isoformat")
+                        else (str(tr.get("completed_at")) if tr and tr.get("completed_at") else None)
+                    ),
+                })
+                if is_mand and not passed:
+                    assessment_met = False
+                    if score is None:
+                        unmet_requirements.append(
+                            f"Mandatory assessment '{tname}' has not been completed (requires {threshold:.0f}%)."
+                        )
+                    else:
+                        unmet_requirements.append(
+                            f"Mandatory assessment '{tname}' failed ({score:.0f}% achieved; {threshold:.0f}% required)."
+                        )
+            if not any_mandatory:
+                assessment_met = False
+                unmet_requirements.append("Task requires assessment verification, but no mandatory topics passed.")
+        elif task.get("exam_id"):
+            req_exam_threshold = float(task.get("exam_passing_score") or 70.0)
+            if is_reset:
+                assessment_met = False
+                unmet_requirements.append(
+                    f"Required assessment was reset and must be passed (>= {req_exam_threshold:.0f}%)."
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT er.assessment_score, er.passed
+                    FROM exam_results er
+                    LEFT JOIN assessment_attempts att ON er.attempt_id = att.attempt_id
+                    WHERE er.agent_id = %s AND er.exam_id = %s
+                      AND (att.status IS NULL OR att.status = 'SUBMITTED')
+                      AND (%s IS NULL OR er.completed_at >= %s)
+                    ORDER BY er.completed_at DESC, er.exam_result_id DESC
+                    LIMIT 1
+                    """,
+                    (agent_id, task["exam_id"], reset_time, reset_time),
+                )
+                er = cursor.fetchone()
+                er_score = float(er["assessment_score"]) if er and er.get("assessment_score") is not None else None
+                if not (er and er.get("passed") and er_score is not None and er_score >= req_exam_threshold):
+                    assessment_met = False
+                    if er_score is None:
+                        unmet_requirements.append(
+                            f"Mandatory exam has not been completed (requires {req_exam_threshold:.0f}%)."
+                        )
+                    else:
+                        unmet_requirements.append(
+                            f"Mandatory exam failed ({er_score:.0f}% achieved; {req_exam_threshold:.0f}% required)."
+                        )
+        else:
+            assessment_met = False
+            unmet_requirements.append("Task requires a competency assessment, but no assessment topics are configured.")
+
+    is_eligible = bool(account_active and experience_met and certification_met and assessment_met)
+    return {
+        "is_eligible": is_eligible,
+        "account_active": account_active,
+        "experience_met": experience_met,
+        "certification_met": certification_met,
+        "assessment_met": assessment_met,
+        "agent_experience_months": agent_exp,
+        "minimum_experience_months": min_exp,
+        "missing_certifications": missing_certifications,
+        "certification_checks": certification_checks,
+        "required_topics": required_topics_summary,
+        "verified_certifications": [serialize_sql_row(r) for r in active_cert_rows],
+        "is_reset": is_reset,
+        "unmet_requirements": unmet_requirements,
+    }
+
+
+def _validate_task_payload(task_data, cursor=None, existing_row=None):
     """
     Independently validate and normalize task creation/update payload.
-    Enforces business rules for title, category, description, compensation,
-    eligibility requirements, and assessment configuration.
+    Enforces business rules for title, category, description, structured specification,
+    compensation, work arrangement, eligibility requirements, and assessment configuration.
+    When `existing_row` is provided, omitted optional specification keys preserve existing DB values.
     """
+    existing = existing_row or {}
+
+    def _opt_str(key, max_len=None):
+        if existing_row is not None and key not in task_data:
+            val = existing.get(key)
+        else:
+            val = task_data.get(key)
+        if val is None:
+            return None
+        s = str(val).strip()
+        if not s:
+            return None
+        return s[:max_len] if max_len else s
+
     task_name = (task_data.get("task_name") or "").strip()
     if not task_name:
         raise ValueError("Task title is required.")
@@ -3052,10 +4070,82 @@ def _validate_task_payload(task_data, cursor=None):
 
     is_publish = (status == "ACTIVE")
 
-    # Description
+    # Overview & Description fields
+    employer_name = _opt_str("employer_name", 150)
     description = (task_data.get("description") or "").strip()
     if is_publish and len(description) < 20:
         raise ValueError("Detailed task description is required when publishing (minimum 20 characters).")
+    role_purpose = _opt_str("role_purpose")
+    intended_outcome = _opt_str("intended_outcome")
+    target_stakeholders = _opt_str("target_stakeholders", 255)
+
+    # Key Responsibilities
+    if existing_row is not None and "responsibilities" not in task_data and "responsibilities_json" not in task_data:
+        responsibilities = _normalize_string_list(_parse_json_field(existing.get("responsibilities_json"), []))
+    else:
+        raw_resp = task_data.get("responsibilities") if "responsibilities" in task_data else task_data.get("responsibilities_json")
+        responsibilities = _normalize_string_list(raw_resp)
+
+    # Expected Deliverables (structured + legacy string sync)
+    if existing_row is not None and "deliverables_structured" not in task_data and "deliverables_json" not in task_data and "deliverables" not in task_data:
+        deliverables_structured = _normalize_deliverables_list(_parse_json_field(existing.get("deliverables_json"), []))
+        deliverables = existing.get("deliverables")
+    else:
+        raw_deliv_struct = (
+            task_data.get("deliverables_structured")
+            if "deliverables_structured" in task_data
+            else task_data.get("deliverables_json")
+        )
+        deliverables = _opt_str("deliverables")
+        if raw_deliv_struct is not None:
+            deliverables_structured = _normalize_deliverables_list(raw_deliv_struct)
+            if not deliverables and deliverables_structured:
+                deliverables = _format_deliverables_text(deliverables_structured)
+        elif existing_row is not None and existing.get("deliverables_json") is not None and "deliverables" in task_data and not task_data.get("deliverables"):
+            deliverables_structured = []
+        elif existing_row is not None and existing.get("deliverables_json") is not None and "deliverables" not in task_data:
+            deliverables_structured = _normalize_deliverables_list(_parse_json_field(existing.get("deliverables_json"), []))
+        else:
+            deliverables_structured = []
+
+    # Required & Preferred Skills (task-level structured specification + legacy string sync)
+    if existing_row is not None and "skills_specification" not in task_data and "skills_specification_json" not in task_data and "required_skills" not in task_data:
+        skills_specification = _normalize_skills_specification(_parse_json_field(existing.get("skills_specification_json"), {"mandatory": [], "preferred": []}))
+        required_skills = existing.get("required_skills")
+    else:
+        raw_skills_spec = (
+            task_data.get("skills_specification")
+            if "skills_specification" in task_data
+            else task_data.get("skills_specification_json")
+        )
+        raw_skills = task_data.get("required_skills")
+        if isinstance(raw_skills, list):
+            required_skills = ", ".join([str(s).strip() for s in raw_skills if str(s).strip()]) or None
+        elif isinstance(raw_skills, str):
+            required_skills = raw_skills.strip() or None
+        else:
+            required_skills = existing.get("required_skills") if (existing_row is not None and "required_skills" not in task_data) else None
+
+        if raw_skills_spec is not None:
+            skills_specification = _normalize_skills_specification(raw_skills_spec)
+            if not required_skills:
+                combined_skills = skills_specification["mandatory"] + skills_specification["preferred"]
+                required_skills = ", ".join(combined_skills) or None
+        elif existing_row is not None and "required_skills" not in task_data:
+            skills_specification = _normalize_skills_specification(_parse_json_field(existing.get("skills_specification_json"), {"mandatory": [], "preferred": []}))
+        else:
+            skills_specification = {"mandatory": [], "preferred": []}
+
+    # Tools & Resources
+    if existing_row is not None and "tools_and_resources" not in task_data and "tools_resources_json" not in task_data:
+        tools_and_resources = _normalize_string_list(_parse_json_field(existing.get("tools_resources_json"), []), max_len=150)
+    else:
+        raw_tools = (
+            task_data.get("tools_and_resources")
+            if "tools_and_resources" in task_data
+            else task_data.get("tools_resources_json")
+        )
+        tools_and_resources = _normalize_string_list(raw_tools, max_len=150)
 
     # Work Arrangement
     work_arrangement = (task_data.get("work_arrangement") or "Remote").strip()
@@ -3066,20 +4156,24 @@ def _validate_task_payload(task_data, cursor=None):
     if is_publish and work_arrangement in ("Hybrid", "On-site") and not location:
         raise ValueError(f"Location or eligible region is required for {work_arrangement} work arrangement.")
 
-    deliverables = (task_data.get("deliverables") or "").strip() or None
+    working_hours = _opt_str("working_hours", 150)
+    work_conditions = _opt_str("work_conditions")
 
-    # Required skills
-    raw_skills = task_data.get("required_skills")
-    if isinstance(raw_skills, list):
-        required_skills = ", ".join([str(s).strip() for s in raw_skills if str(s).strip()]) or None
-    elif isinstance(raw_skills, str):
-        required_skills = raw_skills.strip() or None
-    else:
-        required_skills = None
+    raw_start_date = existing.get("start_date") if (existing_row is not None and "start_date" not in task_data) else task_data.get("start_date")
+    start_date = None
+    if raw_start_date not in (None, ""):
+        try:
+            if isinstance(raw_start_date, str):
+                sd_parsed = datetime.strptime(raw_start_date.split("T")[0], "%Y-%m-%d").date()
+            else:
+                sd_parsed = raw_start_date
+            start_date = sd_parsed.strftime("%Y-%m-%d")
+        except Exception:
+            raise ValueError("Start date must be a valid date in YYYY-MM-DD format.")
 
     # Compensation
     payment_type = (task_data.get("payment_type") or "Fixed Budget").strip()
-    if payment_type not in ("Hourly", "Fixed Budget"):
+    if payment_type not in ("Hourly", "Fixed Budget", "Daily", "Task-Based"):
         payment_type = "Fixed Budget"
 
     currency = (task_data.get("currency") or "KES").strip().upper()[:10]
@@ -3087,6 +4181,9 @@ def _validate_task_payload(task_data, cursor=None):
     hourly_rate_min = None
     hourly_rate_max = None
     fixed_budget = None
+    compensation_amount = None
+    payment_terms = _opt_str("payment_terms", 255)
+    payment_frequency = _opt_str("payment_frequency", 100)
 
     if payment_type == "Hourly":
         raw_h_min = task_data.get("hourly_rate_min") if task_data.get("hourly_rate_min") is not None else task_data.get("hourly_rate")
@@ -3113,16 +4210,25 @@ def _validate_task_payload(task_data, cursor=None):
             if raw_h_min not in (None, ""):
                 try:
                     hourly_rate_min = float(raw_h_min)
-                except:
+                except Exception:
                     pass
             if raw_h_max not in (None, ""):
                 try:
                     hourly_rate_max = float(raw_h_max)
-                except:
+                except Exception:
                     pass
+        compensation_amount = hourly_rate_min
 
     elif payment_type == "Fixed Budget":
-        raw_budget = task_data.get("fixed_budget") if task_data.get("fixed_budget") is not None else task_data.get("total_budget")
+        raw_budget = (
+            task_data.get("fixed_budget")
+            if task_data.get("fixed_budget") not in (None, "")
+            else (
+                task_data.get("total_budget")
+                if task_data.get("total_budget") not in (None, "")
+                else task_data.get("compensation_amount")
+            )
+        )
         if is_publish:
             if raw_budget in (None, ""):
                 raise ValueError("Total fixed budget is required for fixed-price work.")
@@ -3136,7 +4242,31 @@ def _validate_task_payload(task_data, cursor=None):
             if raw_budget not in (None, ""):
                 try:
                     fixed_budget = float(raw_budget)
-                except:
+                except Exception:
+                    pass
+        compensation_amount = fixed_budget
+
+    elif payment_type in ("Daily", "Task-Based"):
+        raw_amt = (
+            task_data.get("compensation_amount")
+            if task_data.get("compensation_amount") not in (None, "")
+            else task_data.get("fixed_budget")
+        )
+        label = "Daily rate" if payment_type == "Daily" else "Per-task compensation amount"
+        if is_publish:
+            if raw_amt in (None, ""):
+                raise ValueError(f"{label} is required for {payment_type} compensation.")
+            try:
+                compensation_amount = float(raw_amt)
+                if compensation_amount <= 0:
+                    raise ValueError(f"{label} must be greater than zero.")
+            except (ValueError, TypeError):
+                raise ValueError(f"{label} must be a valid positive number.")
+        else:
+            if raw_amt not in (None, ""):
+                try:
+                    compensation_amount = float(raw_amt)
+                except Exception:
                     pass
 
     # Positions count: strictly positive whole number
@@ -3226,19 +4356,62 @@ def _validate_task_payload(task_data, cursor=None):
         except (ValueError, TypeError):
             min_skill_score = None
 
-    # Section D: Assessment configuration
+    # Section D: Assessment configuration (supports per-topic passing_score & is_mandatory)
     exam_req = 1 if bool(task_data.get("exam_required") or task_data.get("assessment_required")) else 0
     raw_exam_id = task_data.get("exam_id")
+    raw_topic_configs = task_data.get("required_topics_config")
     raw_topic_ids = task_data.get("required_topic_ids")
-    topic_ids = []
-    if isinstance(raw_topic_ids, list):
+
+    topic_configs = []
+    seen_tids = set()
+
+    if isinstance(raw_topic_configs, list) and len(raw_topic_configs) > 0:
+        for cfg in raw_topic_configs:
+            if not isinstance(cfg, dict):
+                continue
+            raw_tid = cfg.get("topic_id")
+            if raw_tid in (None, "", 0, "0"):
+                continue
+            try:
+                tid = int(raw_tid)
+            except (ValueError, TypeError):
+                raise ValueError("Invalid assessment topic ID in topic configuration.")
+            if tid in seen_tids:
+                continue
+            seen_tids.add(tid)
+
+            raw_pass = cfg.get("passing_score")
+            custom_pass = None
+            if raw_pass not in (None, ""):
+                try:
+                    custom_pass = round(float(raw_pass), 2)
+                except (ValueError, TypeError):
+                    raise ValueError(f"Passing threshold for topic {tid} must be numeric.")
+                if custom_pass < 1.0 or custom_pass > 100.0:
+                    raise ValueError("Topic passing threshold must be between 1% and 100%.")
+
+            is_mand = True if cfg.get("is_mandatory") is None else bool(cfg.get("is_mandatory"))
+            topic_configs.append({
+                "topic_id": tid,
+                "is_mandatory": is_mand,
+                "passing_score": custom_pass,
+            })
+    elif isinstance(raw_topic_ids, list):
         for tid in raw_topic_ids:
             try:
                 if tid not in (None, "", 0, "0"):
-                    topic_ids.append(int(tid))
+                    int_tid = int(tid)
+                    if int_tid not in seen_tids:
+                        seen_tids.add(int_tid)
+                        topic_configs.append({
+                            "topic_id": int_tid,
+                            "is_mandatory": True,
+                            "passing_score": None,
+                        })
             except (ValueError, TypeError):
                 pass
 
+    topic_ids = [c["topic_id"] for c in topic_configs]
     exam_id = None
 
     if exam_req:
@@ -3249,7 +4422,6 @@ def _validate_task_payload(task_data, cursor=None):
                 raise ValueError("Invalid exam template ID.")
 
         if cursor:
-            # Validate assessment topics if provided
             if topic_ids:
                 format_strings = ','.join(['%s'] * len(topic_ids))
                 cursor.execute(f"SELECT topic_id FROM assessment_topics WHERE topic_id IN ({format_strings}) AND status = 'ACTIVE'", tuple(topic_ids))
@@ -3258,7 +4430,6 @@ def _validate_task_payload(task_data, cursor=None):
                 if invalid_tids:
                     raise ValueError(f"Assessment topic ID(s) {invalid_tids} are not active or do not exist.")
 
-                # If exam_id is not given, resolve it from topic_id
                 if not exam_id:
                     cursor.execute(f"SELECT DISTINCT exam_id FROM exam_questions WHERE topic_id IN ({format_strings}) AND exam_id IS NOT NULL LIMIT 1", tuple(topic_ids))
                     mapped_row = cursor.fetchone()
@@ -3283,21 +4454,43 @@ def _validate_task_payload(task_data, cursor=None):
 
     return {
         "task_name": task_name,
+        "employer_name": employer_name,
         "category_id": category_id,
         "description": description,
+        "role_purpose": role_purpose,
+        "intended_outcome": intended_outcome,
+        "target_stakeholders": target_stakeholders,
+        "responsibilities": responsibilities,
+        "responsibilities_json": json.dumps(responsibilities) if responsibilities else None,
         "status": status,
         "work_arrangement": work_arrangement,
         "location": location,
+        "working_hours": working_hours,
         "deliverables": deliverables,
+        "deliverables_structured": deliverables_structured,
+        "deliverables_json": json.dumps(deliverables_structured) if deliverables_structured else None,
         "required_skills": required_skills,
+        "skills_specification": skills_specification,
+        "skills_specification_json": (
+            json.dumps(skills_specification)
+            if (skills_specification.get("mandatory") or skills_specification.get("preferred"))
+            else None
+        ),
+        "tools_and_resources": tools_and_resources,
+        "tools_resources_json": json.dumps(tools_and_resources) if tools_and_resources else None,
         "payment_type": payment_type,
         "currency": currency,
         "hourly_rate_min": hourly_rate_min,
         "hourly_rate_max": hourly_rate_max,
         "fixed_budget": fixed_budget,
+        "compensation_amount": compensation_amount,
+        "payment_terms": payment_terms,
+        "payment_frequency": payment_frequency,
         "positions_count": positions_count,
         "application_deadline": application_deadline,
         "expected_duration": expected_duration,
+        "start_date": start_date,
+        "work_conditions": work_conditions,
         "minimum_competency": min_comp,
         "required_certification_id": primary_cert_id,
         "required_certification_ids": cert_ids,
@@ -3306,7 +4499,8 @@ def _validate_task_payload(task_data, cursor=None):
         "minimum_skill_score": min_skill_score,
         "exam_required": exam_req,
         "exam_id": exam_id,
-        "required_topic_ids": topic_ids
+        "required_topic_ids": topic_ids,
+        "required_topics_config": topic_configs,
     }
 
 
@@ -3323,28 +4517,37 @@ def _sync_task_certifications(cursor, task_id, cert_ids):
         logger.warning(f"Could not sync task_certifications: {e}")
 
 
-def _sync_task_assessment_topics(cursor, task_id, exam_id, exam_required, category_id=None, topic_ids=None):
+def _sync_task_assessment_topics(cursor, task_id, exam_id, exam_required, category_id=None, topic_ids=None, topic_configs=None):
     """
-    Synchronize task_assessment_topics with explicit topic_ids (or inferred from exam/category).
+    Synchronize task_assessment_topics with explicit topic configs (supporting per-task passing_score
+    and is_mandatory) or fallback topic_ids / exam / category resolution.
     """
     cursor.execute("DELETE FROM task_assessment_topics WHERE task_id = %s", (task_id,))
     if not exam_required:
         return
 
-    final_topic_ids = list(topic_ids) if topic_ids else []
-    if not final_topic_ids and exam_id:
+    final_configs = list(topic_configs) if topic_configs else []
+    if not final_configs and topic_ids:
+        final_configs = [{"topic_id": tid, "is_mandatory": True, "passing_score": None} for tid in topic_ids]
+
+    if not final_configs and exam_id:
         cursor.execute("SELECT DISTINCT topic_id FROM exam_questions WHERE exam_id = %s AND topic_id IS NOT NULL", (exam_id,))
-        final_topic_ids = [r["topic_id"] for r in cursor.fetchall()]
+        final_configs = [{"topic_id": r["topic_id"], "is_mandatory": True, "passing_score": None} for r in cursor.fetchall()]
 
-    if not final_topic_ids and category_id:
+    if not final_configs and category_id:
         cursor.execute("SELECT topic_id FROM assessment_topics WHERE category_id = %s AND status = 'ACTIVE'", (category_id,))
-        final_topic_ids = [r["topic_id"] for r in cursor.fetchall()]
+        final_configs = [{"topic_id": r["topic_id"], "is_mandatory": True, "passing_score": None} for r in cursor.fetchall()]
 
-    for tid in final_topic_ids:
+    for cfg in final_configs:
         cursor.execute("""
-            INSERT IGNORE INTO task_assessment_topics (task_id, topic_id, is_mandatory)
-            VALUES (%s, %s, 1)
-        """, (task_id, tid))
+            INSERT IGNORE INTO task_assessment_topics (task_id, topic_id, is_mandatory, passing_score)
+            VALUES (%s, %s, %s, %s)
+        """, (
+            task_id,
+            cfg["topic_id"],
+            1 if cfg.get("is_mandatory", True) else 0,
+            cfg.get("passing_score"),
+        ))
 
 
 def create_task_with_requirements(task_data, admin_user_id=None):
@@ -3362,17 +4565,27 @@ def create_task_with_requirements(task_data, admin_user_id=None):
 
             cursor.execute("""
                 INSERT INTO tasks (
-                    category_id, task_name, description, status,
-                    work_arrangement, location, deliverables, required_skills,
+                    category_id, task_name, employer_name, description, role_purpose, intended_outcome,
+                    target_stakeholders, responsibilities_json, status,
+                    work_arrangement, location, working_hours, deliverables, deliverables_json,
+                    required_skills, skills_specification_json, tools_resources_json,
                     payment_type, currency, hourly_rate_min, hourly_rate_max, fixed_budget,
-                    positions_count, application_deadline, expected_duration, exam_id
+                    compensation_amount, payment_terms, payment_frequency,
+                    positions_count, application_deadline, expected_duration, start_date, work_conditions, exam_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, (
-                validated["category_id"], validated["task_name"], validated["description"], validated["status"],
-                validated["work_arrangement"], validated["location"], validated["deliverables"], validated["required_skills"],
-                validated["payment_type"], validated["currency"], validated["hourly_rate_min"], validated["hourly_rate_max"], validated["fixed_budget"],
-                validated["positions_count"], validated["application_deadline"], validated["expected_duration"], validated["exam_id"]
+                validated["category_id"], validated["task_name"], validated["employer_name"],
+                validated["description"], validated["role_purpose"], validated["intended_outcome"],
+                validated["target_stakeholders"], validated["responsibilities_json"], validated["status"],
+                validated["work_arrangement"], validated["location"], validated["working_hours"],
+                validated["deliverables"], validated["deliverables_json"],
+                validated["required_skills"], validated["skills_specification_json"], validated["tools_resources_json"],
+                validated["payment_type"], validated["currency"], validated["hourly_rate_min"],
+                validated["hourly_rate_max"], validated["fixed_budget"], validated["compensation_amount"],
+                validated["payment_terms"], validated["payment_frequency"],
+                validated["positions_count"], validated["application_deadline"], validated["expected_duration"],
+                validated["start_date"], validated["work_conditions"], validated["exam_id"]
             ))
             task_id = cursor.lastrowid
 
@@ -3393,9 +4606,15 @@ def create_task_with_requirements(task_data, admin_user_id=None):
             # Synchronize task certifications
             _sync_task_certifications(cursor, task_id, validated["required_certification_ids"])
 
-            # Synchronize task assessment topics
+            # Synchronize task assessment topics (with optional per-task thresholds)
             _sync_task_assessment_topics(
-                cursor, task_id, validated["exam_id"], validated["exam_required"], validated["category_id"], validated["required_topic_ids"]
+                cursor,
+                task_id,
+                validated["exam_id"],
+                validated["exam_required"],
+                validated["category_id"],
+                validated["required_topic_ids"],
+                topic_configs=validated["required_topics_config"],
             )
 
             # Synchronize task skills catalogue tags
@@ -3439,19 +4658,19 @@ def create_task_with_requirements(task_data, admin_user_id=None):
 
 
 def update_task_with_requirements(task_id, task_data, admin_user_id=None):
-    """Update an existing task and its requirements transactionally."""
+    """Update an existing task and its requirements transactionally while preserving omitted fields."""
     conn = get_mysql_connection()
     if not conn:
         raise RuntimeError("Database connection unavailable.")
 
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT task_id, status FROM tasks WHERE task_id = %s", (task_id,))
+            cursor.execute("SELECT * FROM tasks WHERE task_id = %s", (task_id,))
             existing = cursor.fetchone()
             if not existing:
                 raise ValueError(f"Task with ID {task_id} not found.")
 
-            validated = _validate_task_payload(task_data, cursor=cursor)
+            validated = _validate_task_payload(task_data, cursor=cursor, existing_row=existing)
 
             if existing["status"] == "IN_PROGRESS":
                 cursor.execute(
@@ -3466,26 +4685,59 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
                 if validated["status"] in ("ACTIVE", "IN_PROGRESS"):
                     validated["status"] = "ACTIVE" if validated["positions_count"] > assigned_cnt else "IN_PROGRESS"
 
+            # Preserve existing exam_id if assessment config was omitted on a partial update
+            exam_id_to_save = validated["exam_id"]
+            has_topic_payload = any(
+                k in task_data
+                for k in ("required_topics_config", "required_topic_ids", "exam_required", "assessment_required", "exam_id")
+            )
+            if not has_topic_payload:
+                exam_id_to_save = existing.get("exam_id")
+
             cursor.execute("""
                 UPDATE tasks
                 SET 
-                    category_id = %s, task_name = %s, description = %s, status = %s,
-                    work_arrangement = %s, location = %s, deliverables = %s, required_skills = %s,
-                    payment_type = %s, currency = %s, hourly_rate_min = %s, hourly_rate_max = %s, fixed_budget = %s,
-                    positions_count = %s, application_deadline = %s, expected_duration = %s, exam_id = %s,
+                    category_id = %s, task_name = %s, employer_name = %s, description = %s,
+                    role_purpose = %s, intended_outcome = %s, target_stakeholders = %s,
+                    responsibilities_json = %s, status = %s,
+                    work_arrangement = %s, location = %s, working_hours = %s,
+                    deliverables = %s, deliverables_json = %s,
+                    required_skills = %s, skills_specification_json = %s, tools_resources_json = %s,
+                    payment_type = %s, currency = %s, hourly_rate_min = %s, hourly_rate_max = %s,
+                    fixed_budget = %s, compensation_amount = %s, payment_terms = %s, payment_frequency = %s,
+                    positions_count = %s, application_deadline = %s, expected_duration = %s,
+                    start_date = %s, work_conditions = %s, exam_id = %s,
                     updated_at = NOW()
                 WHERE task_id = %s
             """, (
-                validated["category_id"], validated["task_name"], validated["description"], validated["status"],
-                validated["work_arrangement"], validated["location"], validated["deliverables"], validated["required_skills"],
-                validated["payment_type"], validated["currency"], validated["hourly_rate_min"], validated["hourly_rate_max"], validated["fixed_budget"],
-                validated["positions_count"], validated["application_deadline"], validated["expected_duration"], validated["exam_id"],
+                validated["category_id"], validated["task_name"], validated["employer_name"],
+                validated["description"], validated["role_purpose"], validated["intended_outcome"],
+                validated["target_stakeholders"], validated["responsibilities_json"], validated["status"],
+                validated["work_arrangement"], validated["location"], validated["working_hours"],
+                validated["deliverables"], validated["deliverables_json"],
+                validated["required_skills"], validated["skills_specification_json"], validated["tools_resources_json"],
+                validated["payment_type"], validated["currency"], validated["hourly_rate_min"],
+                validated["hourly_rate_max"], validated["fixed_budget"], validated["compensation_amount"],
+                validated["payment_terms"], validated["payment_frequency"],
+                validated["positions_count"], validated["application_deadline"], validated["expected_duration"],
+                validated["start_date"], validated["work_conditions"], exam_id_to_save,
                 task_id
             ))
 
-            cursor.execute("SELECT requirement_id FROM task_requirements WHERE task_id = %s LIMIT 1", (task_id,))
+            cursor.execute("SELECT * FROM task_requirements WHERE task_id = %s LIMIT 1", (task_id,))
             req_row = cursor.fetchone()
+            has_cert_payload = ("required_certification_ids" in task_data or "required_certification_id" in task_data)
+            has_exp_payload = ("minimum_experience_months" in task_data or "min_experience_months" in task_data)
+            has_exam_flag_payload = ("exam_required" in task_data or "assessment_required" in task_data)
+
             if req_row:
+                next_cert_id = validated["required_certification_id"] if has_cert_payload else req_row["required_certification_id"]
+                next_min_exp = validated["minimum_experience_months"] if has_exp_payload else req_row["minimum_experience_months"]
+                next_exam_req = validated["exam_required"] if has_exam_flag_payload else req_row["exam_required"]
+                next_min_comp = validated["minimum_competency"] if "minimum_competency" in task_data else req_row["minimum_competency"]
+                next_skill_id = validated["required_skill_id"] if "required_skill_id" in task_data else req_row["required_skill_id"]
+                next_skill_score = validated["minimum_skill_score"] if "minimum_skill_score" in task_data else req_row["minimum_skill_score"]
+
                 cursor.execute("""
                     UPDATE task_requirements
                     SET minimum_competency = %s, required_certification_id = %s,
@@ -3493,10 +4745,8 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
                         minimum_skill_score = %s, exam_required = %s
                     WHERE task_id = %s
                 """, (
-                    validated["minimum_competency"], validated["required_certification_id"],
-                    validated["minimum_experience_months"], validated["required_skill_id"],
-                    validated["minimum_skill_score"], validated["exam_required"],
-                    task_id
+                    next_min_comp, next_cert_id, next_min_exp,
+                    next_skill_id, next_skill_score, next_exam_req, task_id
                 ))
             else:
                 cursor.execute("""
@@ -3512,24 +4762,33 @@ def update_task_with_requirements(task_id, task_data, admin_user_id=None):
                     validated["minimum_skill_score"], validated["exam_required"]
                 ))
 
-            # Synchronize task certifications
-            _sync_task_certifications(cursor, task_id, validated["required_certification_ids"])
+            # Synchronize task certifications only if certification fields were sent
+            if has_cert_payload:
+                _sync_task_certifications(cursor, task_id, validated["required_certification_ids"])
 
-            # Synchronize task assessment topics
-            _sync_task_assessment_topics(
-                cursor, task_id, validated["exam_id"], validated["exam_required"], validated["category_id"], validated["required_topic_ids"]
-            )
+            # Synchronize task assessment topics only if topic/exam config fields were sent
+            if has_topic_payload:
+                _sync_task_assessment_topics(
+                    cursor,
+                    task_id,
+                    exam_id_to_save,
+                    validated["exam_required"],
+                    validated["category_id"],
+                    validated["required_topic_ids"],
+                    topic_configs=validated["required_topics_config"],
+                )
 
-            # Synchronize task skills catalogue tags
-            from backend.skills_and_docs import sync_task_skills
-            sync_task_skills(
-                cursor,
-                task_id,
-                skill_ids=task_data.get("required_skill_ids"),
-                mandatory_skill_ids=task_data.get("mandatory_skill_ids"),
-                required_skills_text=validated["required_skills"],
-                actor_user_id=admin_user_id,
-            )
+            # Synchronize task skills catalogue tags only if skill fields were sent
+            if any(k in task_data for k in ("required_skill_ids", "mandatory_skill_ids", "required_skills", "skills_specification", "skills_specification_json")):
+                from backend.skills_and_docs import sync_task_skills
+                sync_task_skills(
+                    cursor,
+                    task_id,
+                    skill_ids=task_data.get("required_skill_ids"),
+                    mandatory_skill_ids=task_data.get("mandatory_skill_ids"),
+                    required_skills_text=validated["required_skills"],
+                    actor_user_id=admin_user_id,
+                )
 
             cursor.execute("""
                 INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
@@ -3898,6 +5157,193 @@ def build_task_suitability_features(
     return build_complete_stage2_feature_dict(raw_context)
 
 
+def _record_stage2_inference_if_changed(
+    cursor,
+    application_id,
+    task_id,
+    agent_id,
+    suitability_info,
+    model_trace,
+):
+    """
+    Persist a Stage 2 LR v3 advisory prediction into `stage2_inference_logs`
+    when no identical prediction exists for (application_id, task_id, agent_id, model_version).
+    Strictly non-fatal so telemetry logging never disrupts applicant retrieval or assignment.
+    """
+    try:
+        raw_score = suitability_info.get("suitability_score")
+        if raw_score is None:
+            return False
+
+        score = round(float(raw_score), 4)
+        raw_pct = suitability_info.get("suitability_percent")
+        pct = round(float(raw_pct if raw_pct is not None else score * 100.0), 2)
+        predicted_class = int(suitability_info.get("predicted_class") or 0)
+        advisory_tier = str(
+            suitability_info.get("advisory_tier")
+            or suitability_info.get("suitability_label")
+            or "Needs Review"
+        )[:64]
+        advisory_tier_code = str(suitability_info.get("advisory_tier_code") or "caution")[:32]
+        applied_threshold = round(
+            float(suitability_info.get("applied_threshold") or (model_trace or {}).get("applied_threshold") or 0.60),
+            2,
+        )
+        model_name = str((model_trace or {}).get("model_name") or "VerifyMesh_Stage2_Suitability_LR_v3")[:120]
+        model_version = str((model_trace or {}).get("model_version") or "3.0.0")[:32]
+        model_sha256 = (model_trace or {}).get("model_sha256")
+        if model_sha256 is not None:
+            model_sha256 = str(model_sha256)[:64]
+        feature_snapshot_json = json.dumps(suitability_info.get("engineered_features") or {})
+
+        if application_id is not None:
+            cursor.execute(
+                """
+                SELECT suitability_score, advisory_tier_code
+                FROM stage2_inference_logs
+                WHERE application_id = %s AND task_id = %s AND agent_id = %s AND model_version = %s
+                ORDER BY inference_id DESC
+                LIMIT 1
+                """,
+                (application_id, task_id, agent_id, model_version),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT suitability_score, advisory_tier_code
+                FROM stage2_inference_logs
+                WHERE application_id IS NULL AND task_id = %s AND agent_id = %s AND model_version = %s
+                ORDER BY inference_id DESC
+                LIMIT 1
+                """,
+                (task_id, agent_id, model_version),
+            )
+
+        prev = cursor.fetchone()
+        if prev is not None:
+            if (
+                abs(float(prev["suitability_score"]) - score) < 0.0001
+                and prev["advisory_tier_code"] == advisory_tier_code
+            ):
+                return False
+
+        cursor.execute(
+            """
+            INSERT INTO stage2_inference_logs (
+                application_id, task_id, agent_id, model_name, model_version, model_sha256,
+                suitability_score, suitability_percent, predicted_class,
+                advisory_tier, advisory_tier_code, applied_threshold, feature_snapshot_json
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                application_id,
+                task_id,
+                agent_id,
+                model_name,
+                model_version,
+                model_sha256,
+                score,
+                pct,
+                predicted_class,
+                advisory_tier,
+                advisory_tier_code,
+                applied_threshold,
+                feature_snapshot_json,
+            ),
+        )
+        return True
+    except Exception as ex:
+        logger.warning(
+            f"Non-fatal: could not persist Stage 2 inference log for app={application_id}, task={task_id}: {ex}"
+        )
+        return False
+
+
+def _get_agents_past_tasks_summary(cursor, agent_ids):
+    """
+    Batch-load real completed task history, performance ratings, and current active
+    assignment workload per agent for Workforce Officer decision support.
+    """
+    unique_ids = sorted({int(aid) for aid in (agent_ids or []) if aid is not None})
+    summary = {
+        aid: {
+            "past_tasks_count": 0,
+            "rated_tasks_count": 0,
+            "average_rating": None,
+            "active_assignments_count": 0,
+            "past_tasks": [],
+        }
+        for aid in unique_ids
+    }
+    if not unique_ids:
+        return summary
+
+    placeholders = ", ".join(["%s"] * len(unique_ids))
+    cursor.execute(
+        f"""
+        SELECT
+            tas.assignment_id,
+            tas.task_id,
+            tas.agent_id,
+            tas.assignment_status,
+            tas.assigned_at,
+            tas.completed_at,
+            tas.completion_notes,
+            tas.performance_rating,
+            t.task_name,
+            c.category_name,
+            u_comp.full_name AS rated_by_name
+        FROM task_assignments tas
+        JOIN tasks t ON tas.task_id = t.task_id
+        LEFT JOIN categories c ON t.category_id = c.category_id
+        LEFT JOIN users u_comp ON tas.completed_by = u_comp.user_id
+        WHERE tas.agent_id IN ({placeholders})
+          AND tas.assignment_status IN ('COMPLETED', 'ASSIGNED')
+        ORDER BY COALESCE(tas.completed_at, tas.assigned_at) DESC, tas.assignment_id DESC
+        """,
+        tuple(unique_ids),
+    )
+
+    ratings_acc = {aid: [] for aid in unique_ids}
+    for raw in cursor.fetchall():
+        aid = int(raw["agent_id"])
+        entry = summary.get(aid)
+        if not entry:
+            continue
+        if raw["assignment_status"] == "ASSIGNED":
+            entry["active_assignments_count"] += 1
+            continue
+        if raw["assignment_status"] == "COMPLETED":
+            entry["past_tasks_count"] += 1
+            rating_val = float(raw["performance_rating"]) if raw.get("performance_rating") is not None else None
+            if rating_val is not None:
+                ratings_acc[aid].append(rating_val)
+            if len(entry["past_tasks"]) < 10:
+                completed_iso = (
+                    raw["completed_at"].isoformat()
+                    if raw.get("completed_at") and hasattr(raw["completed_at"], "isoformat")
+                    else raw.get("completed_at")
+                )
+                entry["past_tasks"].append({
+                    "assignment_id": raw["assignment_id"],
+                    "task_id": raw["task_id"],
+                    "task_name": raw["task_name"],
+                    "category_name": raw.get("category_name"),
+                    "completed_at": completed_iso,
+                    "performance_rating": rating_val,
+                    "completion_notes": raw.get("completion_notes"),
+                    "rated_by_name": raw.get("rated_by_name"),
+                })
+
+    for aid, r_list in ratings_acc.items():
+        if r_list:
+            summary[aid]["rated_tasks_count"] = len(r_list)
+            summary[aid]["average_rating"] = round(sum(r_list) / len(r_list), 1)
+
+    return summary
+
+
 def get_task_applicants(task_id):
     """
     Retrieve all applicants for a given task, including full agent profile,
@@ -3927,7 +5373,8 @@ def get_task_applicants(task_id):
 
             # Retrieve configured assessment topics for this specific task (authoritative topic mapping)
             cursor.execute("""
-                SELECT tat.topic_id, tat.is_mandatory, top.topic_name, top.passing_score,
+                SELECT tat.topic_id, tat.is_mandatory, top.topic_name,
+                       COALESCE(tat.passing_score, top.passing_score) AS passing_score,
                        top.description AS topic_description, top.estimated_minutes
                 FROM task_assessment_topics tat
                 JOIN assessment_topics top ON tat.topic_id = top.topic_id
@@ -3989,6 +5436,20 @@ def get_task_applicants(task_id):
                     ta.live_check_notes,
                     ta.live_check_verified_by,
                     ta.live_check_completed_at,
+                    tas.assignment_id,
+                    tas.assignment_status,
+                    tas.eligibility_snapshot_json,
+                    tas.start_date AS assignment_start_date,
+                    tas.end_date AS assignment_end_date,
+                    tas.assignment_instructions,
+                    tas.contact_name AS assignment_contact_name,
+                    tas.contact_email AS assignment_contact_email,
+                    tas.contact_phone AS assignment_contact_phone,
+                    tas.completed_at AS assignment_completed_at,
+                    tas.completion_notes AS assignment_completion_notes,
+                    tas.performance_rating AS assignment_performance_rating,
+                    tas.cancelled_at AS assignment_cancelled_at,
+                    tas.cancellation_reason AS assignment_cancellation_reason,
                     u.user_id,
                     u.full_name,
                     u.email,
@@ -3999,10 +5460,43 @@ def get_task_applicants(task_id):
                 JOIN agents a ON ta.agent_id = a.agent_id
                 JOIN users u ON a.user_id = u.user_id
                 LEFT JOIN users u_assign ON ta.assigned_by = u_assign.user_id
+                LEFT JOIN (
+                    SELECT t1.*
+                    FROM task_assignments t1
+                    INNER JOIN (
+                        SELECT application_id, MAX(assignment_id) AS max_asg_id
+                        FROM task_assignments
+                        GROUP BY application_id
+                    ) latest_asg ON t1.assignment_id = latest_asg.max_asg_id
+                ) tas ON tas.application_id = ta.application_id
                 WHERE ta.task_id = %s
                 ORDER BY ta.applied_at DESC
             """, (task_id,))
             applicants = cursor.fetchall()
+            past_summary_map = _get_agents_past_tasks_summary(
+                cursor, [app["agent_id"] for app in applicants]
+            )
+
+            # Load all mandatory certifications for this task (task_certifications + legacy column)
+            cursor.execute("""
+                SELECT tc.certification_id, c.certification_name
+                FROM task_certifications tc
+                JOIN certifications c ON tc.certification_id = c.certification_id
+                WHERE tc.task_id = %s AND tc.is_mandatory = 1
+                ORDER BY tc.certification_id
+            """, (task_id,))
+            task_req_certs = list(cursor.fetchall())
+            task_req_cert_ids = {r["certification_id"] for r in task_req_certs}
+            if task.get("required_certification_id") and task["required_certification_id"] not in task_req_cert_ids:
+                cursor.execute(
+                    "SELECT certification_name FROM certifications WHERE certification_id = %s LIMIT 1",
+                    (task["required_certification_id"],),
+                )
+                c_row = cursor.fetchone()
+                task_req_certs.append({
+                    "certification_id": task["required_certification_id"],
+                    "certification_name": c_row["certification_name"] if c_row else f"Certification #{task['required_certification_id']}",
+                })
 
             from src.task_suitability_inference import task_suitability_engine
             traceability_meta = task_suitability_engine.get_traceability_metadata()
@@ -4010,9 +5504,20 @@ def get_task_applicants(task_id):
             synthetic_disclaimer = traceability_meta.get("synthetic_data_disclaimer", "")
 
             results = []
+            logged_stage2_rows = False
             for app in applicants:
                 user_id = app["user_id"]
                 agent_id = app["agent_id"]
+                agent_hist = past_summary_map.get(
+                    agent_id,
+                    {
+                        "past_tasks_count": 0,
+                        "rated_tasks_count": 0,
+                        "average_rating": None,
+                        "active_assignments_count": 0,
+                        "past_tasks": [],
+                    },
+                )
 
                 # 1. Check for non-destructive assessment reset in audit_logs
                 cursor.execute("""
@@ -4104,6 +5609,41 @@ def get_task_applicants(task_id):
                         if tid not in valid_task_topic_results:
                             valid_task_topic_results[tid] = r
 
+                # Confirmed assignments honor their verified assignment-time eligibility snapshot
+                # so subsequent demo/audit reset requests never contradict assigned status.
+                is_confirmed_assignment = bool(
+                    app.get("status") == "Assigned"
+                    and app.get("assignment_id")
+                    and app.get("assignment_status") in ("ASSIGNED", "COMPLETED")
+                )
+                elig_snap = (
+                    _parse_json_field(app.get("eligibility_snapshot_json"), {})
+                    if is_confirmed_assignment
+                    else {}
+                )
+                effective_reset = False if is_confirmed_assignment else is_reset
+                if is_confirmed_assignment and isinstance(elig_snap, dict):
+                    for snap_top in elig_snap.get("topic_results") or []:
+                        snap_tid = snap_top.get("topic_id")
+                        if snap_tid in required_topic_ids and snap_tid not in valid_task_topic_results:
+                            valid_task_topic_results[snap_tid] = {
+                                "result_id": snap_top.get("result_id"),
+                                "topic_id": snap_tid,
+                                "attempt_id": snap_top.get("attempt_id"),
+                                "score": snap_top.get("score"),
+                                "passed": 1 if snap_top.get("passed") else 0,
+                                "completed_at": snap_top.get("completed_at"),
+                                "attempt_status": "SUBMITTED",
+                            }
+                    if latest_score is None and valid_task_topic_results:
+                        snap_scores = [
+                            float(v["score"])
+                            for v in valid_task_topic_results.values()
+                            if v.get("score") is not None
+                        ]
+                        if snap_scores:
+                            latest_score = round(sum(snap_scores) / len(snap_scores), 2)
+
                 # 3. Explicit Competency Assessment States
                 competency_states = {}
                 topic_evaluations = []
@@ -4122,7 +5662,7 @@ def get_task_applicants(task_id):
                     else:
                         c_mand = bool(configured_topics_map[tid].get("is_mandatory", True))
                         c_threshold = float(configured_topics_map[tid]["passing_score"])
-                        if is_reset or tid not in valid_task_topic_results:
+                        if effective_reset or tid not in valid_task_topic_results:
                             c_state = COMPETENCY_STATE_NOT_ASSESSED
                             c_score = None
                             c_passed = False
@@ -4133,7 +5673,7 @@ def get_task_applicants(task_id):
                             top_res = valid_task_topic_results[tid]
                             c_score = float(top_res["score"]) if top_res["score"] is not None else None
                             c_attempt_id = top_res.get("attempt_id")
-                            c_passed = bool(top_res["passed"]) and (c_score is not None and c_score >= c_threshold) and not is_reset
+                            c_passed = bool(top_res["passed"]) and (c_score is not None and c_score >= c_threshold) and not effective_reset
                             if c_passed:
                                 c_state = COMPETENCY_STATE_ASSESSED_AND_PASSED
                             else:
@@ -4154,30 +5694,69 @@ def get_task_applicants(task_id):
                     topic_evaluations.append(competency_states[tid])
 
                 # 4. Stage 1 Deterministic Prerequisite Evaluation (Authoritative Gatekeeper)
-                req_cert_id = task.get("required_certification_id")
-                has_cert = True
-                if req_cert_id:
-                    has_cert = any(c["certification_id"] == req_cert_id for c in certs)
+                active_cert_ids = {c["certification_id"] for c in certs}
+                missing_certifications = [
+                    rc["certification_name"] for rc in task_req_certs if rc["certification_id"] not in active_cert_ids
+                ]
+                has_cert = len(missing_certifications) == 0
 
                 min_exp = int(task.get("minimum_experience_months") or 0)
-                agent_exp = int(app.get("experience_months") or 0)
+                agent_exp = _compute_verified_experience_months(cursor, agent_id, app.get("experience_months") or 0)
                 meets_exp = agent_exp >= min_exp
 
                 exam_req = bool(task.get("exam_required"))
                 if exam_req:
                     if required_topic_ids:
-                        has_assessment = all_mandatory_topics_passed and not is_reset
+                        has_assessment = all_mandatory_topics_passed and not effective_reset
                     elif task.get("exam_id"):
-                        has_assessment = exam_passed and not is_reset
+                        req_exam_threshold = float(task.get("exam_passing_score") or 70.0)
+                        has_assessment = (
+                            exam_passed
+                            and not effective_reset
+                            and latest_score is not None
+                            and latest_score >= req_exam_threshold
+                        )
                     else:
                         has_assessment = False
                 else:
                     has_assessment = True
                 assessment_passed = has_assessment
 
+                unmet_requirements = []
+                is_active_agent = app.get("agent_status", "ACTIVE") == "ACTIVE"
+                if not is_active_agent:
+                    unmet_requirements.append(f"Agent account is '{app.get('agent_status')}' (must be ACTIVE).")
+                if not meets_exp:
+                    unmet_requirements.append(
+                        f"Verified experience is {agent_exp} month(s); {min_exp} month(s) required."
+                    )
+                for mcert in missing_certifications:
+                    unmet_requirements.append(f"Missing verified mandatory certification: '{mcert}'.")
+                if exam_req and not has_assessment:
+                    if required_topic_ids:
+                        for tid in sorted(required_topic_ids):
+                            t_eval = competency_states.get(tid, {})
+                            if t_eval.get("is_mandatory", True) and not t_eval.get("passed"):
+                                if t_eval.get("score") is None:
+                                    unmet_requirements.append(
+                                        f"Mandatory assessment '{t_eval.get('topic_name')}' not completed (requires {float(t_eval.get('passing_score') or 70):.0f}%)."
+                                    )
+                                else:
+                                    unmet_requirements.append(
+                                        f"Mandatory assessment '{t_eval.get('topic_name')}' failed ({float(t_eval['score']):.0f}% < {float(t_eval.get('passing_score') or 70):.0f}% required)."
+                                    )
+                    else:
+                        unmet_requirements.append("Required competency assessment not passed.")
+
+                if is_confirmed_assignment and isinstance(elig_snap, dict) and elig_snap.get("all_mandatory_requirements_verified"):
+                    has_cert = True
+                    meets_exp = True
+                    has_assessment = True
+                    assessment_passed = True
+                    unmet_requirements = []
+
                 pred_comp = pred["predicted_competency"] if pred else "Unassessed"
                 meets_comp = True
-                is_active_agent = app.get("agent_status", "ACTIVE") == "ACTIVE"
                 meets_all = bool(has_cert and meets_exp and has_assessment and is_active_agent)
 
                 # 5. Stage 2 Advisory Suitability Inference:
@@ -4231,6 +5810,16 @@ def get_task_applicants(task_id):
                     engineered_features = suitability_info.get("engineered_features")
                     contributing_factors = suitability_info.get("contributing_factors", [])
                     model_trace = suitability_info.get("model_traceability", traceability_meta)
+                    if suitability_score is not None:
+                        if _record_stage2_inference_if_changed(
+                            cursor,
+                            app["application_id"],
+                            task_id,
+                            agent_id,
+                            suitability_info,
+                            model_trace,
+                        ):
+                            logged_stage2_rows = True
                 elif not meets_all:
                     suitability_score = None
                     suitability_percent = None
@@ -4268,6 +5857,24 @@ def get_task_applicants(task_id):
                     "assigned_at": app["assigned_at"].isoformat() if app.get("assigned_at") and hasattr(app["assigned_at"], "isoformat") else app.get("assigned_at"),
                     "assigned_by": app.get("assigned_by"),
                     "assigned_by_name": app.get("assigned_by_name"),
+                    "assignment_id": app.get("assignment_id"),
+                    "assignment_status": app.get("assignment_status"),
+                    "assignment_start_date": app["assignment_start_date"].isoformat()[:10] if app.get("assignment_start_date") and hasattr(app["assignment_start_date"], "isoformat") else app.get("assignment_start_date"),
+                    "assignment_end_date": app["assignment_end_date"].isoformat()[:10] if app.get("assignment_end_date") and hasattr(app["assignment_end_date"], "isoformat") else app.get("assignment_end_date"),
+                    "assignment_instructions": app.get("assignment_instructions"),
+                    "assignment_contact_name": app.get("assignment_contact_name"),
+                    "assignment_contact_email": app.get("assignment_contact_email"),
+                    "assignment_contact_phone": app.get("assignment_contact_phone"),
+                    "assignment_completed_at": app["assignment_completed_at"].isoformat() if app.get("assignment_completed_at") and hasattr(app["assignment_completed_at"], "isoformat") else app.get("assignment_completed_at"),
+                    "assignment_completion_notes": app.get("assignment_completion_notes"),
+                    "assignment_performance_rating": float(app["assignment_performance_rating"]) if app.get("assignment_performance_rating") is not None else None,
+                    "assignment_cancelled_at": app["assignment_cancelled_at"].isoformat() if app.get("assignment_cancelled_at") and hasattr(app["assignment_cancelled_at"], "isoformat") else app.get("assignment_cancelled_at"),
+                    "assignment_cancellation_reason": app.get("assignment_cancellation_reason"),
+                    "past_tasks_count": agent_hist["past_tasks_count"],
+                    "rated_tasks_count": agent_hist["rated_tasks_count"],
+                    "average_rating": agent_hist["average_rating"],
+                    "active_assignments_count": agent_hist["active_assignments_count"],
+                    "past_tasks": agent_hist["past_tasks"],
                     "notes": app["notes"],
                     "live_check_status": app.get("live_check_status") or "NOT_REQUESTED",
                     "live_check_scheduled_at": app["live_check_scheduled_at"].isoformat() if app.get("live_check_scheduled_at") and hasattr(app["live_check_scheduled_at"], "isoformat") else app.get("live_check_scheduled_at"),
@@ -4288,6 +5895,8 @@ def get_task_applicants(task_id):
                     "latest_score": latest_score,
                     "assessment_passed": assessment_passed,
                     "meets_prerequisites": meets_all,
+                    "unmet_requirements": unmet_requirements,
+                    "missing_certifications": missing_certifications,
                     "prerequisites": {
                         "cert_met": has_cert,
                         "exp_met": meets_exp,
@@ -4345,6 +5954,12 @@ def get_task_applicants(task_id):
             for idx, item in enumerate(eligible_scored, start=1):
                 item["eligible_rank"] = idx
 
+            if logged_stage2_rows:
+                try:
+                    conn.commit()
+                except Exception as ce:
+                    logger.warning(f"Non-fatal: failed committing stage2_inference_logs for task {task_id}: {ce}")
+
             return results
     except Exception as e:
         logger.error(f"Error fetching task applicants for task {task_id}: {e}")
@@ -4362,6 +5977,42 @@ APPLICATION_STATUS_TRANSITIONS = {
     "Rejected": (),
     "Withdrawn": (),
 }
+
+
+def _create_notification_tx(
+    cursor,
+    user_id,
+    notification_type,
+    title,
+    message,
+    action_url=None,
+    related_task_id=None,
+    related_application_id=None,
+    related_assignment_id=None,
+):
+    """Insert an in-app notification row inside an open database transaction."""
+    if not user_id:
+        return None
+    cursor.execute(
+        """
+        INSERT INTO notifications (
+            user_id, notification_type, title, message, action_url,
+            related_task_id, related_application_id, related_assignment_id,
+            is_read, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0, NOW())
+        """,
+        (
+            int(user_id),
+            notification_type,
+            str(title)[:200],
+            str(message),
+            str(action_url)[:255] if action_url else None,
+            related_task_id,
+            related_application_id,
+            related_assignment_id,
+        ),
+    )
+    return cursor.lastrowid
 
 
 def update_task_application_status(application_id, status, notes=None, admin_user_id=None):
@@ -4385,7 +6036,15 @@ def update_task_application_status(application_id, status, notes=None, admin_use
         raise RuntimeError("Database unavailable.")
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT application_id, task_id, agent_id, status FROM task_applications WHERE application_id = %s FOR UPDATE", (application_id,))
+            cursor.execute("""
+                SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status,
+                       t.task_name, a.user_id
+                FROM task_applications ta
+                JOIN tasks t ON ta.task_id = t.task_id
+                JOIN agents a ON ta.agent_id = a.agent_id
+                WHERE ta.application_id = %s
+                FOR UPDATE
+            """, (application_id,))
             app = cursor.fetchone()
             if not app:
                 raise ValueError(f"Application {application_id} not found.")
@@ -4413,6 +6072,35 @@ def update_task_application_status(application_id, status, notes=None, admin_use
                 "new_status": status,
                 "notes": notes
             })))
+
+            status_notif_map = {
+                "Under Review": (
+                    "APPLICATION_UNDER_REVIEW",
+                    f"Application Under Review: {app['task_name']}",
+                    f"A Workforce Officer is reviewing your application for '{app['task_name']}'.",
+                ),
+                "Shortlisted": (
+                    "APPLICATION_SHORTLISTED",
+                    f"Application Shortlisted: {app['task_name']}",
+                    f"Your application for '{app['task_name']}' has been shortlisted for final selection.",
+                ),
+                "Rejected": (
+                    "APPLICATION_REJECTED",
+                    f"Application Not Selected: {app['task_name']}",
+                    f"Your application for '{app['task_name']}' was not selected for assignment.",
+                ),
+            }
+            notif_type, notif_title, notif_msg = status_notif_map[status]
+            _create_notification_tx(
+                cursor,
+                app["user_id"],
+                notif_type,
+                notif_title,
+                notif_msg,
+                action_url="/dashboard?tab=applications",
+                related_task_id=app["task_id"],
+                related_application_id=application_id,
+            )
 
         conn.commit()
         return {"application_id": application_id, "status": status, "notes": notes}
@@ -4578,14 +6266,36 @@ def complete_application_live_check(application_id, outcome, notes=None, admin_u
         conn.close()
 
 
-def assign_task_application(application_id, admin_user_id, override_reason=None):
+def _normalize_optional_date(raw_val, field_name):
+    """Parse optional YYYY-MM-DD / ISO date string into a Python date or None."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        return raw_val.date()
+    if isinstance(raw_val, date):
+        return raw_val
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    date_part = text.split("T")[0]
+    try:
+        return datetime.strptime(date_part, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError(f"Invalid date format for {field_name}: expected YYYY-MM-DD.")
+
+
+def assign_task_application(application_id, admin_user_id, override_reason=None, assignment_data=None):
     """
-    Assign an eligible applicant to a task using transactional row locking.
+    Formally assign an eligible applicant to a task using transactional row locking.
+    Enforces the authoritative Stage 1 deterministic eligibility engine (never overridable).
+    Persists a confirmed `task_assignments` record with immutable original task &
+    eligibility snapshots alongside `task_applications` status = 'Assigned'.
     Respects tasks.positions_count:
       - Keeps task ACTIVE while remaining positions > 0.
       - Transitions task to IN_PROGRESS once all required positions are filled.
       - Never marks a task COMPLETED upon assignment.
     """
+    payload = assignment_data or {}
     conn = get_mysql_connection()
     if not conn:
         raise RuntimeError("Database unavailable.")
@@ -4593,7 +6303,7 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
         with conn.cursor() as cursor:
             cursor.execute("""
                 SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status AS app_status,
-                       t.task_name, t.status AS task_status, t.positions_count,
+                       t.task_name, t.status AS task_status, t.positions_count, t.start_date AS task_start_date,
                        u.user_id, u.full_name, a.experience_months
                 FROM task_applications ta
                 JOIN tasks t ON ta.task_id = t.task_id
@@ -4608,9 +6318,10 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
 
             task_id = app_row["task_id"]
             agent_id = app_row["agent_id"]
+            agent_user_id = app_row["user_id"]
 
             # Lock the parent task row to serialize concurrent assignments
-            cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+            cursor.execute("SELECT status, positions_count, start_date FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
             task_lock = cursor.fetchone()
             if not task_lock:
                 raise ValueError(f"Task {task_id} not found.")
@@ -4627,59 +6338,105 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
             if app_row["app_status"] not in ("Application Submitted", "Under Review", "Shortlisted"):
                 raise ValueError(f"Cannot assign: application is '{app_row['app_status']}' and is not assignable.")
 
+            # Prevent duplicate active assignment for same agent and task
             cursor.execute(
-                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned' FOR UPDATE",
+                """
+                SELECT assignment_id FROM task_assignments
+                WHERE agent_id = %s AND task_id = %s AND assignment_status = 'ASSIGNED'
+                FOR UPDATE
+                """,
+                (agent_id, task_id),
+            )
+            if cursor.fetchone():
+                raise ValueError("Duplicate assignment blocked: Agent already has an active assignment for this task.")
+
+            cursor.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM task_assignments
+                WHERE task_id = %s AND assignment_status = 'ASSIGNED'
+                FOR UPDATE
+                """,
                 (task_id,),
             )
             current_assigned = int((cursor.fetchone() or {}).get("cnt") or 0)
             if current_assigned >= positions_count:
                 raise ValueError(f"Cannot assign task: All {positions_count} required position(s) are already filled.")
 
-            cursor.execute("""
-                SELECT minimum_competency, required_certification_id, minimum_experience_months, exam_required
-                FROM task_requirements WHERE task_id = %s
-            """, (task_id,))
-            req = cursor.fetchone()
+            # Authoritative Stage 1 Deterministic Eligibility Enforcement (cannot be bypassed)
+            eligibility = evaluate_agent_task_eligibility(cursor, agent_id, agent_user_id, task_id)
+            if not eligibility["is_eligible"]:
+                reasons = "; ".join(eligibility["unmet_requirements"]) or "Mandatory task requirements not satisfied."
+                raise EligibilityViolationError(
+                    f"Cannot assign task: Agent does not satisfy all mandatory requirements ({reasons})",
+                    unmet_requirements=eligibility["unmet_requirements"],
+                    eligibility=eligibility,
+                )
 
-            if req:
-                req_cert_id = req["required_certification_id"]
-                if req_cert_id:
-                    cursor.execute("""
-                        SELECT certification_id FROM agent_certifications
-                        WHERE agent_id = %s AND certification_id = %s AND status IN ('ACTIVE', 'VERIFIED')
-                    """, (agent_id, req_cert_id))
-                    if not cursor.fetchone():
-                        raise ValueError("Cannot assign task: Applicant lacks required verified certification.")
+            # Validate optional assignment terms & dates
+            start_date = (
+                _normalize_optional_date(payload.get("start_date"), "start_date")
+                if "start_date" in payload and payload.get("start_date") not in (None, "")
+                else _normalize_optional_date(task_lock.get("start_date"), "start_date")
+            )
+            end_date = _normalize_optional_date(payload.get("end_date"), "end_date")
+            if start_date and end_date and end_date < start_date:
+                raise ValueError("Assignment end_date cannot be earlier than start_date.")
 
-                min_exp = int(req["minimum_experience_months"] or 0)
-                agent_exp = int(app_row["experience_months"] or 0)
-                if agent_exp < min_exp:
-                    raise ValueError(f"Cannot assign task: Applicant has {agent_exp} months experience; task requires {min_exp} months.")
+            instructions = str(payload.get("assignment_instructions") or "").strip() or None
+            assignment_terms = payload.get("assignment_terms")
+            if assignment_terms is not None and not isinstance(assignment_terms, dict):
+                raise ValueError("assignment_terms must be a JSON object.")
 
-                if bool(req["exam_required"]):
-                    cursor.execute("SELECT exam_id FROM tasks WHERE task_id = %s", (task_id,))
-                    t_exam = cursor.fetchone()
-                    exam_id = t_exam["exam_id"] if t_exam else None
-                    passed_assessment = False
-                    if exam_id:
-                        cursor.execute("""
-                            SELECT passed FROM exam_results
-                            WHERE agent_id = %s AND exam_id = %s
-                            ORDER BY exam_result_id DESC LIMIT 1
-                        """, (agent_id, exam_id))
-                        er = cursor.fetchone()
-                        passed_assessment = bool(er and er["passed"])
-                    else:
-                        cursor.execute("""
-                            SELECT passed FROM agent_topic_results
-                            WHERE agent_id = %s
-                            ORDER BY result_id DESC LIMIT 1
-                        """, (agent_id,))
-                        atr = cursor.fetchone()
-                        passed_assessment = bool(atr and atr["passed"])
+            # Resolve officer contact details (explicit payload overrides officer profile defaults)
+            cursor.execute("SELECT full_name, email FROM users WHERE user_id = %s LIMIT 1", (admin_user_id,))
+            officer_row = cursor.fetchone() or {}
+            contact_name = str(payload.get("contact_name") or officer_row.get("full_name") or "").strip()[:150] or None
+            contact_email = str(payload.get("contact_email") or officer_row.get("email") or "").strip()[:150] or None
+            contact_phone = str(payload.get("contact_phone") or "").strip()[:50] or None
 
-                    if not passed_assessment:
-                        raise ValueError("Cannot assign task: Applicant has not passed the required competency assessment.")
+            task_snapshot = _build_task_spec_snapshot(cursor, task_id)
+            eligibility_snapshot = {
+                "verified_at": datetime.now().isoformat(),
+                "verified_by_user_id": admin_user_id,
+                "agent_experience_months": eligibility["agent_experience_months"],
+                "minimum_experience_months": eligibility["minimum_experience_months"],
+                "verified_certifications": eligibility["verified_certifications"],
+                "certification_checks": eligibility["certification_checks"],
+                "topic_results": eligibility["required_topics"],
+                "all_mandatory_requirements_verified": True,
+            }
+
+            cursor.execute(
+                """
+                INSERT INTO task_assignments (
+                    application_id, task_id, agent_id, assigned_by,
+                    assignment_status, assigned_at, start_date, end_date,
+                    assignment_instructions, contact_name, contact_email, contact_phone,
+                    assignment_terms_json, original_task_snapshot_json, eligibility_snapshot_json
+                ) VALUES (
+                    %s, %s, %s, %s,
+                    'ASSIGNED', NOW(), %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s
+                )
+                """,
+                (
+                    application_id,
+                    task_id,
+                    agent_id,
+                    admin_user_id,
+                    start_date,
+                    end_date,
+                    instructions,
+                    contact_name,
+                    contact_email,
+                    contact_phone,
+                    json.dumps(assignment_terms, default=str) if assignment_terms else None,
+                    json.dumps(task_snapshot, default=str),
+                    json.dumps(eligibility_snapshot, default=str),
+                ),
+            )
+            assignment_id = cursor.lastrowid
 
             cursor.execute("""
                 UPDATE task_applications
@@ -4689,6 +6446,14 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                     updated_at = NOW()
                 WHERE application_id = %s
             """, (admin_user_id, application_id))
+
+            cursor.execute("SELECT assigned_at FROM task_assignments WHERE assignment_id = %s LIMIT 1", (assignment_id,))
+            asg_ts_row = cursor.fetchone() or {}
+            assigned_at_iso = (
+                asg_ts_row["assigned_at"].isoformat()
+                if hasattr(asg_ts_row.get("assigned_at"), "isoformat")
+                else str(asg_ts_row.get("assigned_at") or datetime.now().isoformat())
+            )
 
             new_assigned_count = current_assigned + 1
             remaining_positions = max(0, positions_count - new_assigned_count)
@@ -4720,12 +6485,15 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                 INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
                 VALUES (%s, 'TASK_APPLICATION_ASSIGNED', 'task_applications', %s, %s, NOW())
             """, (admin_user_id, application_id, json.dumps({
+                "assignment_id": assignment_id,
                 "application_id": application_id,
                 "task_id": task_id,
                 "task_name": app_row["task_name"],
                 "assigned_agent_id": agent_id,
                 "assigned_agent_name": app_row["full_name"],
                 "status": "Assigned",
+                "assignment_status": "ASSIGNED",
+                "eligibility_verified": True,
                 "task_status": new_task_status,
                 "assigned_count": new_assigned_count,
                 "positions_count": positions_count,
@@ -4737,12 +6505,32 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
                 "override_reason": override_reason,
             })))
 
+            _create_notification_tx(
+                cursor,
+                agent_user_id,
+                "TASK_ASSIGNED",
+                f"Task Assigned: {app_row['task_name']}",
+                (
+                    f"You have been formally assigned to '{app_row['task_name']}'. "
+                    "Review deliverables, schedule, and assignment instructions before starting."
+                ),
+                action_url=f"/assignments/{assignment_id}",
+                related_task_id=task_id,
+                related_application_id=application_id,
+                related_assignment_id=assignment_id,
+            )
+
         conn.commit()
         return {
+            "assignment_id": assignment_id,
             "application_id": application_id,
             "task_id": task_id,
             "agent_id": agent_id,
             "status": "Assigned",
+            "assignment_status": "ASSIGNED",
+            "assigned_at": assigned_at_iso,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
             "task_status": new_task_status,
             "assigned_count": new_assigned_count,
             "positions_count": positions_count,
@@ -4756,10 +6544,126 @@ def assign_task_application(application_id, admin_user_id, override_reason=None)
         conn.close()
 
 
+def _cancel_assignment_tx(cursor, application_id, admin_user_id, reason=None):
+    """Shared transactional cancellation logic for an active assignment."""
+    cursor.execute("""
+        SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status AS app_status,
+               t.task_name, t.status AS task_status, t.positions_count,
+               a.user_id
+        FROM task_applications ta
+        JOIN tasks t ON ta.task_id = t.task_id
+        JOIN agents a ON ta.agent_id = a.agent_id
+        WHERE ta.application_id = %s
+        FOR UPDATE
+    """, (application_id,))
+    app_row = cursor.fetchone()
+    if not app_row:
+        raise ValueError(f"Application {application_id} not found.")
+
+    task_id = app_row["task_id"]
+    cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+    task_row = cursor.fetchone()
+    positions_count = max(1, int((task_row or {}).get("positions_count") or 1))
+
+    cursor.execute(
+        """
+        SELECT assignment_id, assignment_status
+        FROM task_assignments
+        WHERE application_id = %s AND assignment_status = 'ASSIGNED'
+        ORDER BY assignment_id DESC
+        FOR UPDATE
+        """,
+        (application_id,),
+    )
+    active_asg = cursor.fetchone()
+    if app_row["app_status"] != "Assigned" and not active_asg:
+        raise ValueError(f"Application {application_id} is not currently assigned.")
+
+    if active_asg:
+        cursor.execute(
+            """
+            UPDATE task_assignments
+            SET assignment_status = 'CANCELLED',
+                cancelled_at = NOW(),
+                cancelled_by = %s,
+                cancellation_reason = %s
+            WHERE assignment_id = %s
+            """,
+            (admin_user_id, reason, active_asg["assignment_id"]),
+        )
+
+    cursor.execute("""
+        UPDATE task_applications
+        SET status = 'Shortlisted',
+            assigned_at = NULL,
+            assigned_by = NULL,
+            updated_at = NOW()
+        WHERE application_id = %s
+    """, (application_id,))
+
+    cursor.execute(
+        "SELECT COUNT(*) AS cnt FROM task_assignments WHERE task_id = %s AND assignment_status = 'ASSIGNED'",
+        (task_id,),
+    )
+    assigned_count = int((cursor.fetchone() or {}).get("cnt") or 0)
+    new_task_status = task_row["status"]
+    if task_row["status"] == "IN_PROGRESS" and assigned_count < positions_count:
+        new_task_status = "ACTIVE"
+        cursor.execute("UPDATE tasks SET status = 'ACTIVE', updated_at = NOW() WHERE task_id = %s", (task_id,))
+
+    cursor.execute("""
+        INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
+        VALUES (%s, 'TASK_ASSIGNMENT_CANCELLED', 'task_applications', %s, %s, NOW())
+    """, (admin_user_id, application_id, json.dumps({
+        "assignment_id": active_asg["assignment_id"] if active_asg else None,
+        "application_id": application_id,
+        "task_id": task_id,
+        "agent_id": app_row["agent_id"],
+        "assignment_status": "CANCELLED",
+        "new_application_status": "Shortlisted",
+        "new_task_status": new_task_status,
+        "assigned_count": assigned_count,
+        "positions_count": positions_count,
+        "reason": reason,
+    })))
+
+    cancelled_assignment_id = active_asg["assignment_id"] if active_asg else None
+    cleaned_reason = str(reason or "").strip()
+    cancel_msg = (
+        f"Your assignment for '{app_row['task_name']}' was cancelled. Reason: {cleaned_reason}"
+        if cleaned_reason
+        else f"Your assignment for '{app_row['task_name']}' was cancelled by a Workforce Officer."
+    )
+    _create_notification_tx(
+        cursor,
+        app_row["user_id"],
+        "ASSIGNMENT_CANCELLED",
+        f"Assignment Cancelled: {app_row['task_name']}",
+        cancel_msg,
+        action_url=f"/assignments/{cancelled_assignment_id}" if cancelled_assignment_id else "/dashboard?tab=applications",
+        related_task_id=task_id,
+        related_application_id=application_id,
+        related_assignment_id=cancelled_assignment_id,
+    )
+
+    return {
+        "assignment_id": cancelled_assignment_id,
+        "application_id": application_id,
+        "task_id": task_id,
+        "status": "Shortlisted",
+        "assignment_status": "CANCELLED",
+        "task_status": new_task_status,
+        "assigned_count": assigned_count,
+        "positions_count": positions_count,
+        "remaining_positions": max(0, positions_count - assigned_count),
+    }
+
+
 def unassign_task_application(application_id, admin_user_id, reason=None):
     """
     Cancel an assignment for a task application (e.g. for authorised reassignment).
-    Transitions application back to 'Shortlisted', clears assigned_at/assigned_by,
+    Marks `task_assignments.assignment_status = 'CANCELLED'`, transitions application
+    back to 'Shortlisted', clears assigned_at/assigned_by on `task_applications`,
     and reopens an IN_PROGRESS task to ACTIVE if positions become available.
     """
     conn = get_mysql_connection()
@@ -4767,71 +6671,247 @@ def unassign_task_application(application_id, admin_user_id, reason=None):
         raise RuntimeError("Database unavailable.")
     try:
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT ta.application_id, ta.task_id, ta.agent_id, ta.status AS app_status,
-                       t.status AS task_status, t.positions_count
-                FROM task_applications ta
-                JOIN tasks t ON ta.task_id = t.task_id
-                WHERE ta.application_id = %s
-                FOR UPDATE
-            """, (application_id,))
-            app_row = cursor.fetchone()
-            if not app_row:
-                raise ValueError(f"Application {application_id} not found.")
-            if app_row["app_status"] != "Assigned":
-                raise ValueError(f"Application {application_id} is not currently assigned.")
+            res = _cancel_assignment_tx(cursor, application_id, admin_user_id, reason=reason)
+        conn.commit()
+        return res
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-            task_id = app_row["task_id"]
-            cursor.execute("SELECT status, positions_count FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
-            task_row = cursor.fetchone()
-            positions_count = max(1, int((task_row or {}).get("positions_count") or 1))
 
-            cursor.execute("""
-                UPDATE task_applications
-                SET status = 'Shortlisted',
-                    assigned_at = NULL,
-                    assigned_by = NULL,
-                    updated_at = NOW()
-                WHERE application_id = %s
-            """, (application_id,))
-
+def cancel_task_assignment(assignment_id, admin_user_id, reason=None):
+    """Cancel an active assignment by `assignment_id` cleanly and reopen open positions."""
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
             cursor.execute(
-                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned'",
-                (task_id,),
+                "SELECT assignment_id, application_id, assignment_status FROM task_assignments WHERE assignment_id = %s FOR UPDATE",
+                (assignment_id,),
             )
-            assigned_count = int((cursor.fetchone() or {}).get("cnt") or 0)
-            new_task_status = task_row["status"]
-            if task_row["status"] == "IN_PROGRESS" and assigned_count < positions_count:
-                new_task_status = "ACTIVE"
-                cursor.execute("UPDATE tasks SET status = 'ACTIVE', updated_at = NOW() WHERE task_id = %s", (task_id,))
+            asg = cursor.fetchone()
+            if not asg:
+                raise ValueError(f"Assignment {assignment_id} not found.")
+            if asg["assignment_status"] != "ASSIGNED":
+                raise ValueError(f"Cannot cancel assignment in status '{asg['assignment_status']}'.")
+            res = _cancel_assignment_tx(cursor, asg["application_id"], admin_user_id, reason=reason)
+        conn.commit()
+        return res
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-            cursor.execute("""
+
+def complete_task_assignment(assignment_id, admin_user_id, completion_notes=None, performance_rating=None):
+    """Mark an active `ASSIGNED` task assignment as `COMPLETED` with optional 1.0-5.0 performance rating."""
+    parsed_rating = None
+    if performance_rating is not None and str(performance_rating).strip() != "":
+        try:
+            parsed_rating = round(float(performance_rating), 1)
+        except (TypeError, ValueError):
+            raise ValueError("Performance rating must be between 1.0 and 5.0.")
+        if parsed_rating < 1.0 or parsed_rating > 5.0:
+            raise ValueError("Performance rating must be between 1.0 and 5.0.")
+
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT tas.assignment_id, tas.application_id, tas.task_id, tas.agent_id, tas.assignment_status,
+                       t.task_name, a.user_id
+                FROM task_assignments tas
+                JOIN tasks t ON tas.task_id = t.task_id
+                JOIN agents a ON tas.agent_id = a.agent_id
+                WHERE tas.assignment_id = %s
+                FOR UPDATE
+                """,
+                (assignment_id,),
+            )
+            asg = cursor.fetchone()
+            if not asg:
+                raise ValueError(f"Assignment {assignment_id} not found.")
+            if asg["assignment_status"] != "ASSIGNED":
+                raise ValueError(f"Cannot complete assignment in status '{asg['assignment_status']}'.")
+
+            cleaned_notes = str(completion_notes or "").strip() or None
+            cursor.execute(
+                """
+                UPDATE task_assignments
+                SET assignment_status = 'COMPLETED',
+                    completed_at = NOW(),
+                    completed_by = %s,
+                    completion_notes = %s,
+                    performance_rating = %s
+                WHERE assignment_id = %s
+                """,
+                (admin_user_id, cleaned_notes, parsed_rating, assignment_id),
+            )
+            cursor.execute(
+                """
                 INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
-                VALUES (%s, 'TASK_ASSIGNMENT_CANCELLED', 'task_applications', %s, %s, NOW())
-            """, (admin_user_id, application_id, json.dumps({
-                "application_id": application_id,
-                "task_id": task_id,
-                "agent_id": app_row["agent_id"],
-                "new_application_status": "Shortlisted",
-                "new_task_status": new_task_status,
-                "assigned_count": assigned_count,
-                "positions_count": positions_count,
-                "reason": reason,
-            })))
-
+                VALUES (%s, 'TASK_ASSIGNMENT_COMPLETED', 'task_assignments', %s, %s, NOW())
+                """,
+                (admin_user_id, assignment_id, json.dumps({
+                    "assignment_id": assignment_id,
+                    "application_id": asg["application_id"],
+                    "task_id": asg["task_id"],
+                    "agent_id": asg["agent_id"],
+                    "assignment_status": "COMPLETED",
+                    "completion_notes": cleaned_notes,
+                    "performance_rating": parsed_rating,
+                })),
+            )
+            comp_msg = (
+                f"Your assignment for '{asg['task_name']}' has been marked completed (Rating: {parsed_rating:.1f}/5.0)."
+                if parsed_rating is not None
+                else f"Your assignment for '{asg['task_name']}' has been marked completed."
+            )
+            _create_notification_tx(
+                cursor,
+                asg["user_id"],
+                "ASSIGNMENT_COMPLETED",
+                f"Assignment Completed: {asg['task_name']}",
+                comp_msg,
+                action_url=f"/assignments/{assignment_id}",
+                related_task_id=asg["task_id"],
+                related_application_id=asg["application_id"],
+                related_assignment_id=assignment_id,
+            )
         conn.commit()
         return {
-            "application_id": application_id,
-            "task_id": task_id,
-            "status": "Shortlisted",
-            "task_status": new_task_status,
-            "assigned_count": assigned_count,
-            "positions_count": positions_count,
-            "remaining_positions": max(0, positions_count - assigned_count),
+            "assignment_id": assignment_id,
+            "application_id": asg["application_id"],
+            "task_id": asg["task_id"],
+            "agent_id": asg["agent_id"],
+            "assignment_status": "COMPLETED",
+            "completion_notes": cleaned_notes,
+            "performance_rating": parsed_rating,
         }
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def get_admin_all_assignments(status_filter=None):
+    """
+    Retrieve all task assignments across every task for Workforce Officers,
+    ordered with active ASSIGNED items first, then COMPLETED, then CANCELLED.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cursor:
+            where_clause = ""
+            params = []
+            if status_filter and str(status_filter).strip().upper() in ("ASSIGNED", "COMPLETED", "CANCELLED"):
+                where_clause = "WHERE tas.assignment_status = %s"
+                params.append(str(status_filter).strip().upper())
+
+            cursor.execute(
+                f"""
+                SELECT
+                    tas.assignment_id, tas.application_id, tas.task_id, tas.agent_id,
+                    tas.assigned_by, tas.assignment_status, tas.assigned_at,
+                    tas.start_date, tas.end_date, tas.assignment_instructions,
+                    tas.contact_name, tas.contact_email, tas.contact_phone,
+                    tas.completed_at, tas.completed_by, tas.completion_notes,
+                    tas.performance_rating,
+                    tas.cancelled_at, tas.cancelled_by, tas.cancellation_reason,
+                    u.full_name AS agent_name, u.email AS agent_email,
+                    u_by.full_name AS assigned_by_name,
+                    u_comp.full_name AS completed_by_name,
+                    t.task_name, t.status AS task_status, t.expected_duration,
+                    t.payment_type, t.currency, t.hourly_rate_min, t.hourly_rate_max,
+                    t.fixed_budget, t.compensation_amount,
+                    c.category_name
+                FROM task_assignments tas
+                JOIN tasks t ON tas.task_id = t.task_id
+                LEFT JOIN categories c ON t.category_id = c.category_id
+                JOIN agents a ON tas.agent_id = a.agent_id
+                JOIN users u ON a.user_id = u.user_id
+                LEFT JOIN users u_by ON tas.assigned_by = u_by.user_id
+                LEFT JOIN users u_comp ON tas.completed_by = u_comp.user_id
+                {where_clause}
+                ORDER BY
+                    CASE tas.assignment_status
+                        WHEN 'ASSIGNED' THEN 0
+                        WHEN 'COMPLETED' THEN 1
+                        ELSE 2
+                    END,
+                    COALESCE(tas.completed_at, tas.assigned_at) DESC,
+                    tas.assignment_id DESC
+                """,
+                tuple(params),
+            )
+            results = []
+            for raw in cursor.fetchall():
+                item = serialize_sql_row(raw)
+                item["assignment_reference"] = f"VM-ASG-{int(item['assignment_id']):04d}"
+                item["performance_rating"] = (
+                    float(item["performance_rating"])
+                    if item.get("performance_rating") is not None
+                    else None
+                )
+                item["payout"] = _format_task_payout(
+                    item.get("payment_type") or "Fixed Budget",
+                    item.get("currency") or "KES",
+                    item.get("hourly_rate_min"),
+                    item.get("hourly_rate_max"),
+                    item.get("fixed_budget"),
+                    item.get("compensation_amount"),
+                )
+                results.append(item)
+            return results
+    except Exception as e:
+        logger.error(f"Error loading all admin assignments: {e}")
+        return []
+    finally:
+        conn.close()
+
+
+def get_admin_task_assignments(task_id):
+    """Retrieve all assignment records (ASSIGNED/COMPLETED/CANCELLED) for a task for Workforce Officers."""
+    conn = get_mysql_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    tas.assignment_id, tas.application_id, tas.task_id, tas.agent_id,
+                    tas.assigned_by, tas.assignment_status, tas.assigned_at,
+                    tas.start_date, tas.end_date, tas.assignment_instructions,
+                    tas.contact_name, tas.contact_email, tas.contact_phone,
+                    tas.completed_at, tas.completed_by, tas.completion_notes,
+                    tas.performance_rating,
+                    tas.cancelled_at, tas.cancelled_by, tas.cancellation_reason,
+                    u.full_name AS agent_name, u.email AS agent_email,
+                    u_by.full_name AS assigned_by_name
+                FROM task_assignments tas
+                JOIN agents a ON tas.agent_id = a.agent_id
+                JOIN users u ON a.user_id = u.user_id
+                LEFT JOIN users u_by ON tas.assigned_by = u_by.user_id
+                WHERE tas.task_id = %s
+                ORDER BY tas.assigned_at DESC, tas.assignment_id DESC
+                """,
+                (task_id,),
+            )
+            return [serialize_sql_row(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.error(f"Error loading assignments for task {task_id}: {e}")
+        return []
     finally:
         conn.close()
 
@@ -4872,6 +6952,15 @@ def withdraw_agent_application(user_id, application_id):
             positions_count = max(1, int((task_row or {}).get("positions_count") or 1))
 
             cursor.execute("""
+                UPDATE task_assignments
+                SET assignment_status = 'CANCELLED',
+                    cancelled_at = NOW(),
+                    cancelled_by = %s,
+                    cancellation_reason = 'Application withdrawn by agent'
+                WHERE application_id = %s AND assignment_status = 'ASSIGNED'
+            """, (user_id, application_id))
+
+            cursor.execute("""
                 UPDATE task_applications
                 SET status = 'Withdrawn',
                     assigned_at = NULL,
@@ -4881,7 +6970,7 @@ def withdraw_agent_application(user_id, application_id):
             """, (application_id,))
 
             cursor.execute(
-                "SELECT COUNT(*) AS cnt FROM task_applications WHERE task_id = %s AND status = 'Assigned'",
+                "SELECT COUNT(*) AS cnt FROM task_assignments WHERE task_id = %s AND assignment_status = 'ASSIGNED'",
                 (task_id,),
             )
             assigned_count = int((cursor.fetchone() or {}).get("cnt") or 0)
@@ -4921,7 +7010,7 @@ def withdraw_agent_application(user_id, application_id):
 def get_agent_applications(user_id):
     """
     Retrieve all task applications submitted by an agent with live statuses,
-    task details, deliverables, payout, and assignment outcome.
+    task details, deliverables, payout, and confirmed assignment metadata.
     """
     conn = get_mysql_connection()
     if not conn:
@@ -4942,17 +7031,27 @@ def get_agent_applications(user_id):
                     ta.applied_at,
                     ta.updated_at,
                     ta.assigned_at,
+                    ta.assigned_by,
+                    u_assign.full_name AS assigned_by_name,
                     ta.notes,
                     ta.live_check_status,
                     ta.live_check_scheduled_at,
                     ta.live_check_meeting_url,
                     ta.live_check_notes,
                     ta.live_check_completed_at,
+                    tas.assignment_id,
+                    tas.assignment_status,
+                    tas.eligibility_snapshot_json,
+                    tas.start_date AS assignment_start_date,
+                    tas.end_date AS assignment_end_date,
+                    tas.assignment_instructions,
+                    tas.completed_at AS assignment_completed_at,
                     t.task_name,
+                    t.employer_name,
                     t.description AS task_description,
                     t.status AS task_status,
                     t.positions_count,
-                    (SELECT COUNT(*) FROM task_applications ta2 WHERE ta2.task_id = t.task_id AND ta2.status = 'Assigned') AS assigned_count,
+                    (SELECT COUNT(*) FROM task_assignments tas2 WHERE tas2.task_id = t.task_id AND tas2.assignment_status = 'ASSIGNED') AS assigned_count,
                     t.work_arrangement,
                     t.location,
                     t.payment_type,
@@ -4960,11 +7059,23 @@ def get_agent_applications(user_id):
                     t.hourly_rate_min,
                     t.hourly_rate_max,
                     t.fixed_budget,
+                    t.compensation_amount,
                     t.expected_duration,
+                    t.start_date AS task_start_date,
                     c.category_name
                 FROM task_applications ta
                 JOIN tasks t ON ta.task_id = t.task_id
                 JOIN categories c ON t.category_id = c.category_id
+                LEFT JOIN users u_assign ON ta.assigned_by = u_assign.user_id
+                LEFT JOIN (
+                    SELECT t1.*
+                    FROM task_assignments t1
+                    INNER JOIN (
+                        SELECT application_id, MAX(assignment_id) AS max_asg_id
+                        FROM task_assignments
+                        GROUP BY application_id
+                    ) latest_asg ON t1.assignment_id = latest_asg.max_asg_id
+                ) tas ON tas.application_id = ta.application_id
                 WHERE ta.agent_id = %s
                 ORDER BY ta.applied_at DESC
             """, (agent_id,))
@@ -4974,27 +7085,27 @@ def get_agent_applications(user_id):
             for r in rows:
                 pay_type = r.get("payment_type") or "Fixed Budget"
                 curr = r.get("currency") or "KES"
-                h_min = r.get("hourly_rate_min")
-                h_max = r.get("hourly_rate_max")
-                f_bud = r.get("fixed_budget")
-
-                if pay_type == "Hourly" and h_min is not None:
-                    if h_max and float(h_max) > float(h_min):
-                        payout_str = f"{curr} {float(h_min):,.0f} - {float(h_max):,.0f} / hr"
-                    else:
-                        payout_str = f"{curr} {float(h_min):,.0f} / hr"
-                elif f_bud is not None:
-                    payout_str = f"{curr} {float(f_bud):,.0f} (Fixed)"
-                else:
-                    payout_str = "Negotiable"
+                payout_str = _format_task_payout(
+                    pay_type,
+                    curr,
+                    r.get("hourly_rate_min"),
+                    r.get("hourly_rate_max"),
+                    r.get("fixed_budget"),
+                    r.get("compensation_amount"),
+                ) or "Negotiable"
+                has_confirmed_asg = bool(r.get("assignment_id") and r.get("assignment_status") in ("ASSIGNED", "COMPLETED") and r.get("status") == "Assigned")
+                effective_status = r["status"]
+                if effective_status == "Assigned" and not has_confirmed_asg:
+                    effective_status = "Shortlisted"
 
                 results.append({
                     "application_id": r["application_id"],
                     "task_id": r["task_id"],
                     "task_name": r["task_name"],
+                    "employer_name": r.get("employer_name"),
                     "task_description": r.get("task_description"),
                     "category_name": r["category_name"],
-                    "status": r["status"],
+                    "status": effective_status,
                     "task_status": r["task_status"],
                     "positions_count": int(r.get("positions_count") or 1),
                     "assigned_count": int(r.get("assigned_count") or 0),
@@ -5002,10 +7113,23 @@ def get_agent_applications(user_id):
                     "work_arrangement": r["work_arrangement"],
                     "location": r["location"],
                     "expected_duration": r["expected_duration"],
+                    "payment_type": pay_type,
+                    "currency": curr,
                     "payout": payout_str,
                     "applied_at": r["applied_at"].isoformat() if hasattr(r["applied_at"], "isoformat") else str(r["applied_at"]),
                     "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else str(r["updated_at"]),
-                    "assigned_at": r["assigned_at"].isoformat() if r.get("assigned_at") and hasattr(r["assigned_at"], "isoformat") else r.get("assigned_at"),
+                    "assigned_at": r["assigned_at"].isoformat() if has_confirmed_asg and r.get("assigned_at") and hasattr(r["assigned_at"], "isoformat") else (r.get("assigned_at") if has_confirmed_asg else None),
+                    "assigned_by_name": r.get("assigned_by_name") if has_confirmed_asg else None,
+                    "assignment_id": r.get("assignment_id") if has_confirmed_asg else None,
+                    "assignment_status": r.get("assignment_status") if has_confirmed_asg else None,
+                    "start_date": (
+                        r["assignment_start_date"].isoformat()[:10]
+                        if r.get("assignment_start_date") and hasattr(r["assignment_start_date"], "isoformat")
+                        else (r.get("assignment_start_date") or (r["task_start_date"].isoformat()[:10] if r.get("task_start_date") and hasattr(r["task_start_date"], "isoformat") else r.get("task_start_date")))
+                    ),
+                    "end_date": r["assignment_end_date"].isoformat()[:10] if r.get("assignment_end_date") and hasattr(r["assignment_end_date"], "isoformat") else r.get("assignment_end_date"),
+                    "assignment_instructions": r.get("assignment_instructions") if has_confirmed_asg else None,
+                    "completed_at": r["assignment_completed_at"].isoformat() if r.get("assignment_completed_at") and hasattr(r["assignment_completed_at"], "isoformat") else r.get("assignment_completed_at"),
                     "notes": r["notes"],
                     "live_check_status": r.get("live_check_status") or "NOT_REQUESTED",
                     "live_check_scheduled_at": r["live_check_scheduled_at"].isoformat() if r.get("live_check_scheduled_at") and hasattr(r["live_check_scheduled_at"], "isoformat") else r.get("live_check_scheduled_at"),
@@ -5017,6 +7141,347 @@ def get_agent_applications(user_id):
     except Exception as e:
         logger.error(f"Error fetching agent applications for user {user_id}: {e}")
         return []
+    finally:
+        conn.close()
+
+
+def _format_assignment_record(row):
+    """Hydrate a joined `task_assignments` row into an Agent-facing payload (zero ML fields)."""
+    base = serialize_sql_row(row)
+    orig_snap = _parse_json_field(base.pop("original_task_snapshot_json", None), {})
+    elig_snap = _parse_json_field(base.pop("eligibility_snapshot_json", None), {})
+    asg_terms = _parse_json_field(base.pop("assignment_terms_json", None), {})
+
+    spec_fields = _hydrate_task_specification({
+        "employer_name": base.get("employer_name"),
+        "role_purpose": base.get("role_purpose"),
+        "intended_outcome": base.get("intended_outcome"),
+        "target_stakeholders": base.get("target_stakeholders"),
+        "responsibilities_json": base.pop("responsibilities_json", None),
+        "deliverables_json": base.pop("deliverables_json", None),
+        "skills_specification_json": base.pop("skills_specification_json", None),
+        "tools_resources_json": base.pop("tools_resources_json", None),
+        "working_hours": base.get("working_hours"),
+        "start_date": base.get("task_start_date"),
+        "work_conditions": base.get("work_conditions"),
+        "compensation_amount": base.get("compensation_amount"),
+        "payment_terms": base.get("payment_terms"),
+        "payment_frequency": base.get("payment_frequency"),
+    })
+
+    pay_type = base.get("payment_type") or orig_snap.get("payment_type") or "Fixed Budget"
+    curr = base.get("currency") or orig_snap.get("currency") or "KES"
+    payout_str = _format_task_payout(
+        pay_type,
+        curr,
+        base.get("hourly_rate_min"),
+        base.get("hourly_rate_max"),
+        base.get("fixed_budget"),
+        spec_fields.get("compensation_amount"),
+    ) or orig_snap.get("payout")
+
+    asg_start = base.get("start_date") or spec_fields.get("start_date") or orig_snap.get("start_date")
+    asg_end = base.get("end_date")
+
+    return {
+        "assignment_id": base["assignment_id"],
+        "assignment_reference": f"VM-ASG-{int(base['assignment_id']):04d}",
+        "application_id": base["application_id"],
+        "task_id": base["task_id"],
+        "agent_id": base["agent_id"],
+        "assignment_status": base["assignment_status"],
+        "assigned_at": base.get("assigned_at"),
+        "assigned_by": base.get("assigned_by"),
+        "assigned_by_name": base.get("assigned_by_name") or base.get("contact_name"),
+        "start_date": asg_start,
+        "end_date": asg_end,
+        "assignment_instructions": base.get("assignment_instructions"),
+        "assignment_terms": asg_terms if isinstance(asg_terms, dict) else {},
+        "contact": {
+            "name": base.get("contact_name") or base.get("assigned_by_name"),
+            "email": base.get("contact_email") or base.get("assigned_by_email"),
+            "phone": base.get("contact_phone"),
+        },
+        "completed_at": base.get("completed_at"),
+        "completion_notes": base.get("completion_notes"),
+        "performance_rating": float(base["performance_rating"]) if base.get("performance_rating") is not None else None,
+        "cancelled_at": base.get("cancelled_at"),
+        "cancellation_reason": base.get("cancellation_reason"),
+        "task_name": base.get("task_name") or orig_snap.get("task_name"),
+        "title": base.get("task_name") or orig_snap.get("title"),
+        "employer_name": spec_fields.get("employer_name") or orig_snap.get("employer_name"),
+        "category": base.get("category_name") or orig_snap.get("category_name"),
+        "category_name": base.get("category_name") or orig_snap.get("category_name"),
+        "task_status": base.get("task_status"),
+        "description": base.get("task_description") or orig_snap.get("description"),
+        "role_purpose": spec_fields.get("role_purpose") or orig_snap.get("role_purpose"),
+        "intended_outcome": spec_fields.get("intended_outcome") or orig_snap.get("intended_outcome"),
+        "target_stakeholders": spec_fields.get("target_stakeholders") or orig_snap.get("target_stakeholders"),
+        "responsibilities": spec_fields.get("responsibilities") or orig_snap.get("responsibilities", []),
+        "deliverables": base.get("deliverables") or orig_snap.get("deliverables"),
+        "deliverables_structured": spec_fields.get("deliverables_structured") or orig_snap.get("deliverables_structured", []),
+        "required_skills": base.get("required_skills") or orig_snap.get("required_skills"),
+        "skills_specification": spec_fields.get("skills_specification") or orig_snap.get("skills_specification", {"mandatory": [], "preferred": []}),
+        "tools_and_resources": spec_fields.get("tools_and_resources") or orig_snap.get("tools_and_resources", []),
+        "work_arrangement": base.get("work_arrangement") or orig_snap.get("work_arrangement") or "Remote",
+        "location": base.get("location") or orig_snap.get("location"),
+        "working_hours": spec_fields.get("working_hours") or orig_snap.get("working_hours"),
+        "expected_duration": base.get("expected_duration") or orig_snap.get("expected_duration"),
+        "work_conditions": spec_fields.get("work_conditions") or orig_snap.get("work_conditions"),
+        "payment_type": pay_type,
+        "currency": curr,
+        "hourly_rate_min": float(base["hourly_rate_min"]) if base.get("hourly_rate_min") is not None else orig_snap.get("hourly_rate_min"),
+        "hourly_rate_max": float(base["hourly_rate_max"]) if base.get("hourly_rate_max") is not None else orig_snap.get("hourly_rate_max"),
+        "fixed_budget": float(base["fixed_budget"]) if base.get("fixed_budget") is not None else orig_snap.get("fixed_budget"),
+        "compensation_amount": spec_fields.get("compensation_amount") if spec_fields.get("compensation_amount") is not None else orig_snap.get("compensation_amount"),
+        "payout": payout_str,
+        "payment_terms": spec_fields.get("payment_terms") or orig_snap.get("payment_terms"),
+        "payment_frequency": spec_fields.get("payment_frequency") or orig_snap.get("payment_frequency"),
+        "original_task_specification": orig_snap if isinstance(orig_snap, dict) else {},
+        "eligibility_snapshot": elig_snap if isinstance(elig_snap, dict) else {},
+    }
+
+
+def get_agent_assignments(user_id, status_filter=None):
+    """
+    Retrieve confirmed task assignments strictly belonging to the authenticated agent.
+    Omits ML suitability predictions and model confidence scores.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT agent_id FROM agents WHERE user_id = %s LIMIT 1", (user_id,))
+            agent_row = cursor.fetchone()
+            if not agent_row:
+                return []
+            agent_id = agent_row["agent_id"]
+
+            where_extra = ""
+            params = [agent_id]
+            if status_filter and status_filter.upper() in ("ASSIGNED", "COMPLETED", "CANCELLED"):
+                where_extra = " AND tas.assignment_status = %s"
+                params.append(status_filter.upper())
+
+            cursor.execute(
+                f"""
+                SELECT
+                    tas.assignment_id, tas.application_id, tas.task_id, tas.agent_id,
+                    tas.assigned_by, tas.assignment_status, tas.assigned_at,
+                    tas.start_date, tas.end_date, tas.assignment_instructions,
+                    tas.contact_name, tas.contact_email, tas.contact_phone,
+                    tas.assignment_terms_json, tas.original_task_snapshot_json,
+                    tas.eligibility_snapshot_json, tas.completed_at, tas.completion_notes,
+                    tas.performance_rating,
+                    tas.cancelled_at, tas.cancellation_reason,
+                    u_by.full_name AS assigned_by_name, u_by.email AS assigned_by_email,
+                    t.task_name, t.employer_name, t.description AS task_description,
+                    t.role_purpose, t.intended_outcome, t.target_stakeholders,
+                    t.responsibilities_json, t.status AS task_status,
+                    t.work_arrangement, t.location, t.working_hours,
+                    t.deliverables, t.deliverables_json, t.required_skills,
+                    t.skills_specification_json, t.tools_resources_json,
+                    t.payment_type, t.currency, t.hourly_rate_min, t.hourly_rate_max,
+                    t.fixed_budget, t.compensation_amount, t.payment_terms, t.payment_frequency,
+                    t.expected_duration, t.start_date AS task_start_date, t.work_conditions,
+                    c.category_name
+                FROM task_assignments tas
+                JOIN tasks t ON tas.task_id = t.task_id
+                JOIN categories c ON t.category_id = c.category_id
+                LEFT JOIN users u_by ON tas.assigned_by = u_by.user_id
+                WHERE tas.agent_id = %s {where_extra}
+                ORDER BY
+                    CASE tas.assignment_status WHEN 'ASSIGNED' THEN 0 WHEN 'COMPLETED' THEN 1 ELSE 2 END,
+                    tas.assigned_at DESC,
+                    tas.assignment_id DESC
+                """,
+                tuple(params),
+            )
+            return [_format_assignment_record(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.error(f"Error loading assignments for user {user_id}: {e}")
+        return []
+    finally:
+        conn.close()
+
+
+def get_agent_assignment_detail(user_id, assignment_id):
+    """
+    Retrieve a single assignment record verified against the authenticated agent's ownership.
+    Raises PermissionError if the assignment belongs to another agent. Returns None if not found.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT agent_id FROM agents WHERE user_id = %s LIMIT 1", (user_id,))
+            agent_row = cursor.fetchone()
+            if not agent_row:
+                raise PermissionError("Agent profile not found.")
+            agent_id = int(agent_row["agent_id"])
+
+            cursor.execute(
+                """
+                SELECT
+                    tas.assignment_id, tas.application_id, tas.task_id, tas.agent_id,
+                    tas.assigned_by, tas.assignment_status, tas.assigned_at,
+                    tas.start_date, tas.end_date, tas.assignment_instructions,
+                    tas.contact_name, tas.contact_email, tas.contact_phone,
+                    tas.assignment_terms_json, tas.original_task_snapshot_json,
+                    tas.eligibility_snapshot_json, tas.completed_at, tas.completion_notes,
+                    tas.performance_rating,
+                    tas.cancelled_at, tas.cancellation_reason,
+                    u_by.full_name AS assigned_by_name, u_by.email AS assigned_by_email,
+                    t.task_name, t.employer_name, t.description AS task_description,
+                    t.role_purpose, t.intended_outcome, t.target_stakeholders,
+                    t.responsibilities_json, t.status AS task_status,
+                    t.work_arrangement, t.location, t.working_hours,
+                    t.deliverables, t.deliverables_json, t.required_skills,
+                    t.skills_specification_json, t.tools_resources_json,
+                    t.payment_type, t.currency, t.hourly_rate_min, t.hourly_rate_max,
+                    t.fixed_budget, t.compensation_amount, t.payment_terms, t.payment_frequency,
+                    t.expected_duration, t.start_date AS task_start_date, t.work_conditions,
+                    c.category_name
+                FROM task_assignments tas
+                JOIN tasks t ON tas.task_id = t.task_id
+                JOIN categories c ON t.category_id = c.category_id
+                LEFT JOIN users u_by ON tas.assigned_by = u_by.user_id
+                WHERE tas.assignment_id = %s
+                LIMIT 1
+                """,
+                (assignment_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            if int(row["agent_id"]) != agent_id:
+                raise PermissionError("Unauthorized: you can only view your own assignments.")
+            return _format_assignment_record(row)
+    finally:
+        conn.close()
+
+
+def get_user_notifications(user_id, limit=25, unread_only=False):
+    """Fetch persistent in-app notifications and unread count for a user."""
+    try:
+        safe_limit = max(1, min(100, int(limit or 25)))
+    except (TypeError, ValueError):
+        safe_limit = 25
+
+    conn = get_mysql_connection()
+    if not conn:
+        return {"notifications": [], "unread_count": 0}
+    try:
+        with conn.cursor() as cursor:
+            where_clause = "user_id = %s"
+            params = [int(user_id)]
+            if unread_only:
+                where_clause += " AND is_read = 0"
+
+            cursor.execute(
+                f"""
+                SELECT notification_id, user_id, notification_type, title, message,
+                       action_url, related_task_id, related_application_id,
+                       related_assignment_id, is_read, read_at, created_at
+                FROM notifications
+                WHERE {where_clause}
+                ORDER BY created_at DESC, notification_id DESC
+                LIMIT %s
+                """,
+                tuple(params + [safe_limit]),
+            )
+            items = []
+            for row in cursor.fetchall():
+                item = serialize_sql_row(row)
+                item["is_read"] = bool(item.get("is_read"))
+                items.append(item)
+
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = %s AND is_read = 0",
+                (int(user_id),),
+            )
+            unread_count = int((cursor.fetchone() or {}).get("cnt") or 0)
+            return {"notifications": items, "unread_count": unread_count}
+    except Exception as e:
+        logger.error(f"Error fetching notifications for user {user_id}: {e}")
+        return {"notifications": [], "unread_count": 0}
+    finally:
+        conn.close()
+
+
+def mark_notification_read(user_id, notification_id):
+    """Mark a single notification owned by `user_id` as read and return remaining unread count."""
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT notification_id, is_read
+                FROM notifications
+                WHERE notification_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (int(notification_id), int(user_id)),
+            )
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError("Notification not found.")
+
+            if not row["is_read"]:
+                cursor.execute(
+                    """
+                    UPDATE notifications
+                    SET is_read = 1,
+                        read_at = COALESCE(read_at, NOW())
+                    WHERE notification_id = %s AND user_id = %s
+                    """,
+                    (int(notification_id), int(user_id)),
+                )
+
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = %s AND is_read = 0",
+                (int(user_id),),
+            )
+            remaining = int((cursor.fetchone() or {}).get("cnt") or 0)
+        conn.commit()
+        return {
+            "notification_id": int(notification_id),
+            "is_read": True,
+            "unread_count": remaining,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def mark_all_notifications_read(user_id):
+    """Mark all unread notifications for `user_id` as read."""
+    conn = get_mysql_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable.")
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE notifications
+                SET is_read = 1,
+                    read_at = COALESCE(read_at, NOW())
+                WHERE user_id = %s AND is_read = 0
+                """,
+                (int(user_id),),
+            )
+            marked_count = int(cursor.rowcount or 0)
+        conn.commit()
+        return {"marked_count": marked_count, "unread_count": 0}
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -5508,6 +7973,131 @@ def get_agent_profile_data(user_id):
         conn.close()
 
 
+def get_admin_agent_dossier(agent_id):
+    """
+    Build the complete Workforce Officer inspection dossier for an agent:
+    profile info, experiences (without supervisor verification tokens), certifications,
+    per-topic assessment results, active assignments, and rated completed past tasks.
+    """
+    conn = get_mysql_connection()
+    if not conn:
+        return None
+
+    agent_user_id = None
+    topic_assessments = []
+    active_assignments = []
+    past_summary = {
+        "past_tasks_count": 0,
+        "rated_tasks_count": 0,
+        "average_rating": None,
+        "active_assignments_count": 0,
+        "past_tasks": [],
+    }
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id FROM agents WHERE agent_id = %s LIMIT 1", (agent_id,))
+            ag_row = cur.fetchone()
+            if not ag_row:
+                return None
+            agent_user_id = ag_row["user_id"]
+
+            # Latest topic result per active assessment topic
+            cur.execute(
+                """
+                SELECT
+                    top.topic_id,
+                    top.topic_name,
+                    top.passing_score,
+                    atr.result_id,
+                    atr.score,
+                    atr.passed,
+                    atr.completed_at
+                FROM agent_topic_results atr
+                INNER JOIN (
+                    SELECT topic_id, MAX(result_id) AS max_result_id
+                    FROM agent_topic_results
+                    WHERE agent_id = %s
+                    GROUP BY topic_id
+                ) latest_atr ON atr.result_id = latest_atr.max_result_id
+                JOIN assessment_topics top ON atr.topic_id = top.topic_id
+                WHERE top.status = 'ACTIVE'
+                ORDER BY top.topic_id ASC
+                """,
+                (agent_id,),
+            )
+            for row in cur.fetchall():
+                item = serialize_sql_row(row)
+                item["passed"] = bool(item.get("passed"))
+                item["score"] = float(item["score"]) if item.get("score") is not None else None
+                item["passing_score"] = (
+                    float(item["passing_score"]) if item.get("passing_score") is not None else 70.0
+                )
+                topic_assessments.append(item)
+
+            past_summary = _get_agents_past_tasks_summary(cur, [agent_id]).get(
+                int(agent_id), past_summary
+            )
+
+            # Active current assignments
+            cur.execute(
+                """
+                SELECT
+                    tas.assignment_id,
+                    tas.task_id,
+                    t.task_name,
+                    c.category_name,
+                    tas.assigned_at,
+                    tas.start_date,
+                    tas.end_date
+                FROM task_assignments tas
+                JOIN tasks t ON tas.task_id = t.task_id
+                LEFT JOIN categories c ON t.category_id = c.category_id
+                WHERE tas.agent_id = %s
+                  AND tas.assignment_status = 'ASSIGNED'
+                ORDER BY tas.assigned_at DESC, tas.assignment_id DESC
+                """,
+                (agent_id,),
+            )
+            for row in cur.fetchall():
+                asg_item = serialize_sql_row(row)
+                asg_item["assignment_reference"] = f"VM-ASG-{int(asg_item['assignment_id']):04d}"
+                active_assignments.append(asg_item)
+    except Exception as e:
+        logger.error(f"Error building admin dossier query parts for agent {agent_id}: {e}")
+        return None
+    finally:
+        conn.close()
+
+    profile = get_agent_profile_data(agent_user_id)
+    if not profile:
+        return None
+
+    experiences = []
+    for exp in get_agent_experiences(agent_user_id):
+        cleaned = dict(exp)
+        cleaned.pop("verification_token", None)
+        cleaned.pop("token_expires_at", None)
+        experiences.append(cleaned)
+
+    certifications = get_agent_certifications_list(agent_user_id)
+
+    verified_exp = profile.get("verified_experience") or {}
+    verified_exp["total_verified_months"] = verified_exp.get(
+        "total_months", profile.get("experience_months", 0)
+    )
+    profile["verified_experience"] = verified_exp
+    profile["experiences"] = experiences
+    profile["certifications"] = certifications
+    profile["topic_assessments"] = topic_assessments
+    profile["active_assignments"] = active_assignments
+    profile["past_tasks_count"] = past_summary["past_tasks_count"]
+    profile["rated_tasks_count"] = past_summary["rated_tasks_count"]
+    profile["average_rating"] = past_summary["average_rating"]
+    profile["active_assignments_count"] = past_summary["active_assignments_count"]
+    profile["past_tasks"] = past_summary["past_tasks"]
+    return profile
+
+
 def update_agent_profile(user_id, data):
     """
     Update editable personal information for an agent.
@@ -5864,16 +8454,17 @@ def create_agent_certification(user_id, cert_data, doc_meta=None):
             doc_key = doc_meta["storage_key"] if doc_meta else None
             doc_mime = doc_meta["mime_type"] if doc_meta else None
             doc_size = doc_meta["size_bytes"] if doc_meta else None
+            doc_sha256 = doc_meta.get("sha256") if doc_meta else None
             doc_uploader = user_id if doc_meta else None
 
             cur.execute("""
                 INSERT INTO agent_certifications
                 (agent_id, certification_id, certificate_number, issuing_organization, credential_url,
-                 document_original_name, document_storage_key, document_mime_type, document_size_bytes,
+                 document_original_name, document_storage_key, document_mime_type, document_size_bytes, document_sha256,
                  document_uploaded_at, document_uploaded_by,
                  issue_date, expiry_date, status, created_at)
                 VALUES
-                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NOW())
+                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NOW())
             """, (
                 agent_id,
                 final_cert_id,
@@ -5884,6 +8475,7 @@ def create_agent_certification(user_id, cert_data, doc_meta=None):
                 doc_key,
                 doc_mime,
                 doc_size,
+                doc_sha256,
                 datetime.now() if doc_meta else None,
                 doc_uploader,
                 issue_date,
@@ -5901,6 +8493,9 @@ def create_agent_certification(user_id, cert_data, doc_meta=None):
                     INSERT INTO audit_logs (user_id, action, entity_type, entity_id, description, created_at)
                     VALUES (%s, 'CERTIFICATION_DOCUMENT_UPLOADED', 'agent_certifications', %s, %s, NOW())
                 """, (user_id, new_id, f"Uploaded supporting certificate document ({doc_mime}, {doc_size} bytes)"))
+                if doc_sha256:
+                    from backend.skills_and_docs import detect_and_log_duplicate_document
+                    detect_and_log_duplicate_document(cur, user_id, new_id, agent_id, doc_sha256)
 
             conn.commit()
             return {
@@ -5989,6 +8584,7 @@ def get_admin_pending_verifications():
                     ac.document_storage_key,
                     ac.document_mime_type,
                     ac.document_size_bytes,
+                    ac.document_sha256,
                     ac.document_uploaded_at,
                     ac.issue_date,
                     ac.expiry_date,
@@ -6007,6 +8603,9 @@ def get_admin_pending_verifications():
                 item = serialize_sql_row(r)
                 item["has_document"] = bool(item.pop("document_storage_key", None))
                 certs.append(item)
+            if certs:
+                from backend.skills_and_docs import attach_duplicate_document_flags
+                attach_duplicate_document_flags(cur, certs)
 
             cur.execute("""
                 SELECT 

@@ -14,6 +14,11 @@ from backend.db import (
     apply_for_task,
     withdraw_agent_application,
     get_agent_applications,
+    get_agent_assignments,
+    get_agent_assignment_detail,
+    get_user_notifications,
+    mark_notification_read,
+    mark_all_notifications_read,
     get_agent_recent_activities,
     COMPETENCY_ENUM_TO_LABEL,
     COMPETENCY_LABEL_TO_ENUM,
@@ -238,6 +243,50 @@ def agent_applications():
         }), 200
     except Exception as e:
         logger.error(f"Error fetching applications for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@competency_bp.route("/assignments", methods=["GET"])
+def agent_assignments():
+    """Retrieve confirmed task assignments strictly belonging to the authenticated agent."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    status_filter = request.args.get("status")
+    try:
+        assignments = get_agent_assignments(user_id, status_filter=status_filter)
+        active_count = sum(1 for a in assignments if a.get("assignment_status") == "ASSIGNED")
+        return jsonify({
+            "success": True,
+            "data": assignments,
+            "count": len(assignments),
+            "active_count": active_count,
+        }), 200
+    except Exception as e:
+        logger.error(f"Error fetching assignments for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@competency_bp.route("/assignments/<int:assignment_id>", methods=["GET"])
+def agent_assignment_detail(assignment_id):
+    """Retrieve full details of a single assignment owned by the authenticated agent."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    try:
+        detail = get_agent_assignment_detail(user_id, assignment_id)
+        if not detail:
+            return jsonify({"success": False, "error": "Assignment not found."}), 404
+        return jsonify({
+            "success": True,
+            "data": detail,
+        }), 200
+    except PermissionError as pe:
+        return jsonify({"success": False, "error": str(pe)}), 403
+    except Exception as e:
+        logger.error(f"Error fetching assignment {assignment_id} for user {user_id}: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -1943,6 +1992,19 @@ def submit_topic_answers(topic_id):
                 return jsonify({"success": False, "error": f"Active topic {topic_id} not found."}), 404
 
             passing_score = float(topic_record["passing_score"])
+            if task_id:
+                cursor.execute(
+                    """
+                    SELECT passing_score
+                    FROM task_assessment_topics
+                    WHERE task_id = %s AND topic_id = %s
+                    LIMIT 1
+                    """,
+                    (task_id, topic_id),
+                )
+                task_topic_row = cursor.fetchone()
+                if task_topic_row and task_topic_row.get("passing_score") is not None:
+                    passing_score = float(task_topic_row["passing_score"])
 
             # 3. Fetch Topic Questions
             cursor.execute("""
@@ -2270,10 +2332,11 @@ def get_attempt_details(attempt_id):
                     att.subscores_json,
                     att.decision_details,
                     top.topic_name,
-                    top.passing_score AS topic_passing_score,
+                    COALESCE(tat.passing_score, top.passing_score) AS topic_passing_score,
                     t.task_name
                 FROM assessment_attempts att
                 LEFT JOIN assessment_topics top ON att.topic_id = top.topic_id
+                LEFT JOIN task_assessment_topics tat ON tat.task_id = att.task_id AND tat.topic_id = att.topic_id
                 LEFT JOIN tasks t ON att.task_id = t.task_id
                 WHERE att.attempt_id = %s
                 LIMIT 1
@@ -2396,9 +2459,9 @@ def get_task_details(task_id):
     if err:
         return err
 
-    tasks = get_agent_tasks_with_eligibility(user_id)
+    tasks = get_agent_tasks_with_eligibility(user_id, include_task_id=task_id)
     target = next((t for t in tasks if t["task_id"] == task_id), None)
-    if not target:
+    if not target or target.get("status") == "DRAFT":
         return jsonify({"success": False, "error": f"Task {task_id} not found."}), 404
 
     return jsonify({
@@ -2441,3 +2504,59 @@ def submit_topic_retake_request(topic_id):
         return jsonify({"success": False, "error": str(ve)}), 400
     except Exception as e:
         return jsonify({"success": False, "error": f"Failed to submit retake request: {str(e)}"}), 500
+
+
+@competency_bp.route("/notifications", methods=["GET"])
+def agent_notifications():
+    """Fetch recent persistent notifications and unread count for the authenticated agent."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    limit = request.args.get("limit", default=25, type=int)
+    unread_only_raw = str(request.args.get("unread_only", "")).strip().lower()
+    unread_only = unread_only_raw in ("1", "true", "yes")
+    try:
+        res = get_user_notifications(user_id, limit=limit, unread_only=unread_only)
+        return jsonify({
+            "success": True,
+            "data": res["notifications"],
+            "unread_count": res["unread_count"],
+            "count": len(res["notifications"]),
+        }), 200
+    except Exception as e:
+        logger.error(f"Error fetching notifications for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@competency_bp.route("/notifications/<int:notification_id>/read", methods=["POST"])
+def mark_single_notification_read(notification_id):
+    """Mark a single notification belonging to the authenticated agent as read."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    try:
+        res = mark_notification_read(user_id, notification_id)
+        return jsonify({"success": True, "data": res}), 200
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 404
+    except Exception as e:
+        logger.error(f"Error marking notification {notification_id} read for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@competency_bp.route("/notifications/read-all", methods=["POST"])
+def mark_all_agent_notifications_read():
+    """Mark all unread notifications for the authenticated agent as read."""
+    user_id, _role, err = get_authenticated_agent()
+    if err:
+        return err
+
+    try:
+        res = mark_all_notifications_read(user_id)
+        return jsonify({"success": True, "data": res}), 200
+    except Exception as e:
+        logger.error(f"Error marking all notifications read for user {user_id}: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+

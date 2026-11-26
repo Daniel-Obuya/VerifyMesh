@@ -227,6 +227,27 @@ def register():
     if password != confirm_password:
         return jsonify({"success": False, "error": "Passwords do not match."}), 400
 
+    existing_user, lookup_err = find_user_by_credential(email)
+    if lookup_err:
+        return jsonify({
+            "success": False,
+            "error": "Database service is temporarily unavailable. Please try again later."
+        }), 503
+
+    if existing_user:
+        auth_provider = (existing_user.get("auth_provider") or "LOCAL").upper()
+        if auth_provider == "GOOGLE":
+            return jsonify({
+                "success": False,
+                "code": "EMAIL_EXISTS",
+                "error": "An account with this email already exists via Google Sign-In. Please sign in with Google or use Forgot Password to set a password."
+            }), 409
+        return jsonify({
+            "success": False,
+            "code": "EMAIL_EXISTS",
+            "error": "An account with this email already exists. Please sign in instead."
+        }), 409
+
     password_hash = generate_password_hash(password)
     PENDING_SIGNUPS[email] = {
         "full_name": full_name,
@@ -305,7 +326,8 @@ def verify_email():
     PENDING_SIGNUPS.pop(email, None)
 
     if not success:
-        return jsonify({"success": False, "error": error}), 400
+        status_code = 409 if (error and "already exists" in error.lower()) else 400
+        return jsonify({"success": False, "error": error}), status_code
 
     return jsonify({
         "success": True,

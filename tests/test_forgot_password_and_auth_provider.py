@@ -147,6 +147,79 @@ class TestForgotPasswordAndAuthProvider(unittest.TestCase):
             200,
         )
 
+    def test_04_register_rejects_existing_email_before_otp(self):
+        from backend.auth_routes import PENDING_SIGNUPS
+
+        user, err = db.find_or_create_google_user(self.email, "Existing User")
+        self.assertIsNone(err)
+        self.user_id = user["id"]
+
+        fresh_email = "fresh_signup_check_xyz@verifymesh.io"
+        PENDING_SIGNUPS.pop(self.email, None)
+        PENDING_SIGNUPS.pop(fresh_email, None)
+
+        try:
+            with patch("backend.auth_routes.send_verification_email", return_value=True) as mock_send:
+                # 1. Exact existing email -> 409 before OTP email
+                r_dup = self.client.post(
+                    "/api/auth/register",
+                    json={
+                        "full_name": "Duplicate Attempt",
+                        "email": self.email,
+                        "phone": "+254711111111",
+                        "password": "Password123",
+                        "confirm_password": "Password123",
+                    },
+                )
+                self.assertEqual(r_dup.status_code, 409)
+                dup_json = r_dup.get_json()
+                self.assertEqual(dup_json.get("code"), "EMAIL_EXISTS")
+                self.assertIn("Google Sign-In", dup_json.get("error", ""))
+                mock_send.assert_not_called()
+                self.assertNotIn(self.email, PENDING_SIGNUPS)
+
+                # 2. Case-variant existing email -> 409 before OTP email
+                r_dup_upper = self.client.post(
+                    "/api/auth/register",
+                    json={
+                        "full_name": "Duplicate Upper",
+                        "email": self.email.upper(),
+                        "phone": "+254711111111",
+                        "password": "Password123",
+                        "confirm_password": "Password123",
+                    },
+                )
+                self.assertEqual(r_dup_upper.status_code, 409)
+                self.assertEqual(r_dup_upper.get_json().get("code"), "EMAIL_EXISTS")
+                mock_send.assert_not_called()
+
+                # 3. Fresh email succeeds -> 200 and sends OTP once
+                r_fresh = self.client.post(
+                    "/api/auth/register",
+                    json={
+                        "full_name": "Fresh Applicant",
+                        "email": fresh_email,
+                        "phone": "+254722222222",
+                        "password": "Password123",
+                        "confirm_password": "Password123",
+                    },
+                )
+                self.assertEqual(r_fresh.status_code, 200)
+                self.assertTrue(r_fresh.get_json().get("requires_verification"))
+                mock_send.assert_called_once()
+                self.assertIn(fresh_email, PENDING_SIGNUPS)
+        finally:
+            PENDING_SIGNUPS.pop(self.email, None)
+            PENDING_SIGNUPS.pop(fresh_email, None)
+            conn = db.get_mysql_connection()
+            if conn:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM email_verifications WHERE email = %s", (fresh_email,))
+                    conn.commit()
+                finally:
+                    conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

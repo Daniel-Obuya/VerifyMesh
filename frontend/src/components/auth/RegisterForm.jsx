@@ -89,6 +89,12 @@ export const RegisterForm = () => {
       const data = await response.json();
 
       if (!response.ok) {
+        if (response.status === 409 || data.code === 'EMAIL_EXISTS') {
+          setFieldErrors((prev) => ({
+            ...prev,
+            email: data.error || 'An account with this email already exists.',
+          }));
+        }
         throw new Error(data.error || 'Registration failed. Please check your details and try again.');
       }
 

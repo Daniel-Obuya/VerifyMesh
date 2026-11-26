@@ -1,0 +1,38 @@
+-- Migration 022: Dedicated task_assignments table separating formal assignments from task applications
+-- Preserves all existing tasks, task_applications, and relationships.
+
+CREATE TABLE IF NOT EXISTS `task_assignments` (
+  `assignment_id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `application_id` bigint unsigned NOT NULL,
+  `task_id` int unsigned NOT NULL,
+  `agent_id` int unsigned NOT NULL,
+  `assigned_by` int unsigned NOT NULL,
+  `assignment_status` enum('ASSIGNED','COMPLETED','CANCELLED') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ASSIGNED',
+  `assigned_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `start_date` date DEFAULT NULL,
+  `end_date` date DEFAULT NULL,
+  `assignment_instructions` text COLLATE utf8mb4_unicode_ci,
+  `contact_name` varchar(150) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `contact_email` varchar(150) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `contact_phone` varchar(50) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `assignment_terms_json` json DEFAULT NULL,
+  `original_task_snapshot_json` json DEFAULT NULL,
+  `eligibility_snapshot_json` json DEFAULT NULL,
+  `completed_at` datetime DEFAULT NULL,
+  `completed_by` int unsigned DEFAULT NULL,
+  `completion_notes` text COLLATE utf8mb4_unicode_ci,
+  `cancelled_at` datetime DEFAULT NULL,
+  `cancelled_by` int unsigned DEFAULT NULL,
+  `cancellation_reason` text COLLATE utf8mb4_unicode_ci,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`assignment_id`),
+  KEY `idx_ta_application` (`application_id`),
+  KEY `idx_ta_task_status` (`task_id`, `assignment_status`),
+  KEY `idx_ta_agent_status` (`agent_id`, `assignment_status`),
+  KEY `idx_ta_assigned_by` (`assigned_by`),
+  CONSTRAINT `fk_assignment_application` FOREIGN KEY (`application_id`) REFERENCES `task_applications` (`application_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_task` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`task_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_agent` FOREIGN KEY (`agent_id`) REFERENCES `agents` (`agent_id`) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_assignment_assigned_by` FOREIGN KEY (`assigned_by`) REFERENCES `users` (`user_id`) ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

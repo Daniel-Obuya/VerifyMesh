@@ -9,7 +9,7 @@ import sys
 import json
 import time
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from flask import Blueprint, jsonify, request
 
 from backend.config import Config
@@ -121,16 +121,56 @@ def platform_overview():
                 FROM DUAL
             """)
             sys_counts = serialize_sql_row(cursor.fetchone() or {})
+            try:
+                cursor.execute("SELECT COUNT(*) AS cnt FROM stage2_inference_logs")
+                s2_cnt = int((cursor.fetchone() or {}).get("cnt") or 0)
+                sys_counts["stage2_inferences"] = s2_cnt
+                sys_counts["total_ml_predictions"] = int(sys_counts.get("total_ml_predictions") or 0) + s2_cnt
+            except Exception as s2e:
+                logger.warning(f"Could not query stage2_inference_logs in overview: {s2e}")
+                sys_counts["stage2_inferences"] = 0
 
-            # Real user registration trend (grouped by date)
+            # Real daily cumulative user registration trend (zero-filled across window)
+            def _as_date(val):
+                if isinstance(val, datetime):
+                    return val.date()
+                if isinstance(val, date):
+                    return val
+                return datetime.strptime(str(val)[:10], "%Y-%m-%d").date()
+
+            today_date = datetime.now().date()
+            registration_trend = []
             if days_int:
+                start_date = today_date - timedelta(days=days_int)
                 cursor.execute("""
                     SELECT DATE(created_at) AS reg_date, COUNT(*) AS new_users
                     FROM users
-                    WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL %s DAY)
+                    WHERE DATE(created_at) >= %s
                     GROUP BY DATE(created_at)
                     ORDER BY reg_date ASC
-                """, (days_int,))
+                """, (start_date,))
+                daily_counts = {
+                    _as_date(r["reg_date"]): int(r.get("new_users") or 0)
+                    for r in (cursor.fetchall() or [])
+                    if r.get("reg_date") is not None
+                }
+
+                cursor.execute(
+                    "SELECT COUNT(*) AS baseline FROM users WHERE DATE(created_at) < %s",
+                    (start_date,),
+                )
+                running_total = int((cursor.fetchone() or {}).get("baseline") or 0)
+
+                cur_d = start_date
+                while cur_d <= today_date:
+                    cnt = daily_counts.get(cur_d, 0)
+                    running_total += cnt
+                    registration_trend.append({
+                        "date": cur_d.isoformat(),
+                        "new_users": cnt,
+                        "cumulative_users": running_total,
+                    })
+                    cur_d += timedelta(days=1)
             else:
                 cursor.execute("""
                     SELECT DATE(created_at) AS reg_date, COUNT(*) AS new_users
@@ -138,22 +178,52 @@ def platform_overview():
                     GROUP BY DATE(created_at)
                     ORDER BY reg_date ASC
                 """)
-            reg_rows = cursor.fetchall() or []
-            registration_trend = []
-            running_total = 0
-            # Get baseline before window if days_int is set
-            if days_int:
-                cursor.execute("SELECT COUNT(*) AS baseline FROM users WHERE created_at < DATE_SUB(CURDATE(), INTERVAL %s DAY)", (days_int,))
-                running_total = int((cursor.fetchone() or {}).get("baseline") or 0)
-            for row in reg_rows:
-                cnt = int(row.get("new_users") or 0)
-                running_total += cnt
-                d_val = row.get("reg_date")
-                registration_trend.append({
-                    "date": d_val.isoformat() if hasattr(d_val, "isoformat") else str(d_val),
-                    "new_users": cnt,
-                    "cumulative_users": running_total
-                })
+                reg_rows = cursor.fetchall() or []
+                daily_counts = {
+                    _as_date(r["reg_date"]): int(r.get("new_users") or 0)
+                    for r in reg_rows
+                    if r.get("reg_date") is not None
+                }
+                if daily_counts:
+                    sorted_dates = sorted(daily_counts.keys())
+                    first_date = sorted_dates[0]
+                    last_date = sorted_dates[-1]
+                    end_date = max(today_date, last_date)
+
+                    # Pre-launch zero anchor so single-day seed data visibly climbs from 0
+                    registration_trend.append({
+                        "date": (first_date - timedelta(days=1)).isoformat(),
+                        "new_users": 0,
+                        "cumulative_users": 0,
+                    })
+
+                    running_total = 0
+                    if (end_date - first_date).days <= 120:
+                        cur_d = first_date
+                        while cur_d <= end_date:
+                            cnt = daily_counts.get(cur_d, 0)
+                            running_total += cnt
+                            registration_trend.append({
+                                "date": cur_d.isoformat(),
+                                "new_users": cnt,
+                                "cumulative_users": running_total,
+                            })
+                            cur_d += timedelta(days=1)
+                    else:
+                        for d_val in sorted_dates:
+                            cnt = daily_counts[d_val]
+                            running_total += cnt
+                            registration_trend.append({
+                                "date": d_val.isoformat(),
+                                "new_users": cnt,
+                                "cumulative_users": running_total,
+                            })
+                        if end_date > last_date:
+                            registration_trend.append({
+                                "date": end_date.isoformat(),
+                                "new_users": 0,
+                                "cumulative_users": running_total,
+                            })
 
             # Real 7-day audit/platform activity by weekday (Mon..Sun)
             cursor.execute("""
@@ -739,7 +809,7 @@ def platform_system_health():
             tables = [
                 "users", "agents", "tasks", "task_applications",
                 "assessment_topics", "assessment_attempts", "exam_results",
-                "ml_predictions", "eligibility_evaluations", "audit_logs",
+                "ml_predictions", "stage2_inference_logs", "eligibility_evaluations", "audit_logs",
                 "agent_certifications", "agent_experience"
             ]
             table_stats = {}
@@ -858,14 +928,53 @@ def platform_ml_governance():
         except Exception as me:
             logger.warning(f"Failed to read model metadata v3: {me}")
 
-    # Extract real offline evaluation metrics for Corrected_LR_v3_Hardened
+    # Extract real offline evaluation metrics for Corrected_LR_v3_Hardened & peer models
     cv_list = meta_json.get("evaluation_summary_grouped_cv") or []
     lr_metrics = next((m for m in cv_list if m.get("model") == "Corrected_LR_v3_Hardened"), {})
-    cm_tau60 = (meta_json.get("confusion_matrix_oof") or {}).get("tau_060") or {}
+    cm_oof = meta_json.get("confusion_matrix_oof") or {}
+    cm_tau60 = cm_oof.get("tau_060") or {}
+    cm_tau50 = cm_oof.get("tau_050") or {}
     training_ds = meta_json.get("training_dataset") or {}
     pipeline_steps = (meta_json.get("model_configuration") or {}).get("pipeline_steps") or []
     classifier_type = next((s.get("type") for s in pipeline_steps if s.get("name") == "classifier"), "LogisticRegression(C=0.5, penalty='l2', solver='lbfgs')")
-    features_detail = (meta_json.get("feature_specification") or {}).get("features_detail") or {}
+    feature_spec = meta_json.get("feature_specification") or {}
+    features_detail = feature_spec.get("features_detail") or {}
+    intercept = feature_spec.get("intercept")
+    collinearity_improvements = feature_spec.get("collinearity_improvements") or {}
+    advisory_tiers = meta_json.get("advisory_tiers") or {}
+
+    benchmark_display_names = {
+        "Dummy_Majority": "Dummy Majority Baseline",
+        "Baseline_LR_v2_Collinear": "Baseline LR v2 (Collinear)",
+        "Corrected_LR_v3_Hardened": "Corrected LR v3 (Deployed)",
+        "Random_Forest_v3": "Random Forest v3",
+    }
+    model_benchmarks = []
+    for m in cv_list:
+        raw_name = m.get("model")
+        model_benchmarks.append({
+            "model": raw_name,
+            "display_name": benchmark_display_names.get(raw_name, raw_name),
+            "is_deployed": raw_name == "Corrected_LR_v3_Hardened",
+            "roc_auc_mean": m.get("roc_auc_mean"),
+            "roc_auc_std": m.get("roc_auc_std"),
+            "pr_auc_mean": m.get("pr_auc_mean"),
+            "pr_auc_std": m.get("pr_auc_std"),
+            "brier_score_mean": m.get("brier_score_mean"),
+            "brier_score_std": m.get("brier_score_std"),
+            "log_loss_mean": m.get("log_loss_mean"),
+            "log_loss_std": m.get("log_loss_std"),
+            "ece_10bin_mean": m.get("ece_10bin_mean"),
+            "ece_10bin_std": m.get("ece_10bin_std"),
+            "accuracy_tau60_mean": m.get("accuracy_tau60_mean"),
+            "balanced_accuracy_tau60_mean": m.get("balanced_accuracy_tau60_mean"),
+            "balanced_accuracy_tau60_std": m.get("balanced_accuracy_tau60_std"),
+            "precision_tau60_mean": m.get("precision_tau60_mean"),
+            "recall_tau60_mean": m.get("recall_tau60_mean"),
+            "f1_tau60_mean": m.get("f1_tau60_mean"),
+            "macro_f1_tau60_mean": m.get("macro_f1_tau60_mean"),
+            "macro_f1_tau60_std": m.get("macro_f1_tau60_std"),
+        })
 
     feature_details = []
     for f in STAGE2_V3_FEATURES:
@@ -882,39 +991,135 @@ def platform_ml_governance():
     # Query live production prediction statistics from MySQL
     production_usage = {
         "total_ml_predictions": 0,
+        "legacy_stage1_prediction_count": 0,
+        "stage2_inference_count": 0,
+        "stage2_avg_suitability_percent": None,
+        "stage2_tier_distribution": {"strong": 0, "moderate": 0, "caution": 0},
+        "stage2_assignments_total": 0,
+        "stage2_override_assignments": 0,
         "total_eligibility_evaluations": 0,
         "eligible_decisions": 0,
         "ineligible_decisions": 0,
         "last_prediction_at": None,
+        "last_stage2_inference_at": None,
         "last_evaluation_at": None,
+        "recent_stage2_inferences": [],
     }
     conn = get_mysql_connection()
     if conn:
         try:
             with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT
-                        COUNT(*) AS total_ml_predictions,
-                        MAX(predicted_at) AS last_prediction_at
-                    FROM ml_predictions
-                """)
-                mp = serialize_sql_row(cursor.fetchone() or {})
-                production_usage["total_ml_predictions"] = int(mp.get("total_ml_predictions") or 0)
-                production_usage["last_prediction_at"] = mp.get("last_prediction_at")
+                legacy_cnt = 0
+                legacy_last_pred_at = None
+                try:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*) AS total_ml_predictions,
+                            MAX(predicted_at) AS last_prediction_at
+                        FROM ml_predictions
+                    """)
+                    mp = serialize_sql_row(cursor.fetchone() or {})
+                    legacy_cnt = int(mp.get("total_ml_predictions") or 0)
+                    legacy_last_pred_at = mp.get("last_prediction_at")
+                except Exception as lpe:
+                    logger.warning(f"Could not query legacy ml_predictions stats: {lpe}")
 
-                cursor.execute("""
-                    SELECT
-                        COUNT(*) AS total_evals,
-                        SUM(CASE WHEN eligibility_status = 'ELIGIBLE' THEN 1 ELSE 0 END) AS eligible_cnt,
-                        SUM(CASE WHEN eligibility_status != 'ELIGIBLE' THEN 1 ELSE 0 END) AS ineligible_cnt,
-                        MAX(evaluated_at) AS last_eval_at
-                    FROM eligibility_evaluations
-                """)
-                ev = serialize_sql_row(cursor.fetchone() or {})
-                production_usage["total_eligibility_evaluations"] = int(ev.get("total_evals") or 0)
-                production_usage["eligible_decisions"] = int(ev.get("eligible_cnt") or 0)
-                production_usage["ineligible_decisions"] = int(ev.get("ineligible_cnt") or 0)
-                production_usage["last_evaluation_at"] = ev.get("last_eval_at")
+                stage2_cnt = 0
+                last_stage2_at = None
+                try:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*) AS total_stage2,
+                            ROUND(AVG(suitability_percent), 1) AS avg_fit_pct,
+                            SUM(CASE WHEN advisory_tier_code = 'strong' THEN 1 ELSE 0 END) AS strong_cnt,
+                            SUM(CASE WHEN advisory_tier_code = 'moderate' THEN 1 ELSE 0 END) AS moderate_cnt,
+                            SUM(CASE WHEN advisory_tier_code = 'caution' THEN 1 ELSE 0 END) AS caution_cnt,
+                            MAX(evaluated_at) AS last_stage2_at
+                        FROM stage2_inference_logs
+                    """)
+                    s2 = serialize_sql_row(cursor.fetchone() or {})
+                    stage2_cnt = int(s2.get("total_stage2") or 0)
+                    last_stage2_at = s2.get("last_stage2_at")
+                    production_usage["stage2_inference_count"] = stage2_cnt
+                    production_usage["stage2_avg_suitability_percent"] = (
+                        float(s2["avg_fit_pct"]) if s2.get("avg_fit_pct") is not None else None
+                    )
+                    production_usage["stage2_tier_distribution"] = {
+                        "strong": int(s2.get("strong_cnt") or 0),
+                        "moderate": int(s2.get("moderate_cnt") or 0),
+                        "caution": int(s2.get("caution_cnt") or 0),
+                    }
+                    production_usage["last_stage2_inference_at"] = last_stage2_at
+
+                    cursor.execute("""
+                        SELECT
+                            s.inference_id, s.application_id, s.task_id, s.agent_id,
+                            s.model_name, s.model_version, s.suitability_score, s.suitability_percent,
+                            s.predicted_class, s.advisory_tier, s.advisory_tier_code, s.applied_threshold,
+                            s.feature_snapshot_json, s.evaluated_at,
+                            t.task_name, u.full_name AS agent_name
+                        FROM stage2_inference_logs s
+                        LEFT JOIN tasks t ON s.task_id = t.task_id
+                        LEFT JOIN agents a ON s.agent_id = a.agent_id
+                        LEFT JOIN users u ON a.user_id = u.user_id
+                        ORDER BY s.inference_id DESC
+                        LIMIT 15
+                    """)
+                    recent_rows = []
+                    for raw_row in cursor.fetchall():
+                        row = serialize_sql_row(raw_row)
+                        raw_snap = row.pop("feature_snapshot_json", None)
+                        snap = {}
+                        if isinstance(raw_snap, dict):
+                            snap = raw_snap
+                        elif isinstance(raw_snap, str) and raw_snap.strip():
+                            try:
+                                parsed = json.loads(raw_snap)
+                                if isinstance(parsed, dict):
+                                    snap = parsed
+                            except Exception:
+                                snap = {}
+                        row["feature_snapshot"] = snap
+                        recent_rows.append(row)
+                    production_usage["recent_stage2_inferences"] = recent_rows
+                except Exception as s2e:
+                    logger.warning(f"Could not query stage2_inference_logs stats: {s2e}")
+
+                production_usage["legacy_stage1_prediction_count"] = legacy_cnt
+                production_usage["total_ml_predictions"] = legacy_cnt + stage2_cnt
+                ts_candidates = [str(t) for t in (legacy_last_pred_at, last_stage2_at) if t]
+                production_usage["last_prediction_at"] = max(ts_candidates) if ts_candidates else None
+
+                try:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*) AS total_assigned,
+                            SUM(CASE WHEN description LIKE %s THEN 1 ELSE 0 END) AS override_assigned
+                        FROM audit_logs
+                        WHERE action = 'TASK_APPLICATION_ASSIGNED'
+                    """, ('%"ASSIGNED_WITH_OVERRIDE"%',))
+                    ov = serialize_sql_row(cursor.fetchone() or {})
+                    production_usage["stage2_assignments_total"] = int(ov.get("total_assigned") or 0)
+                    production_usage["stage2_override_assignments"] = int(ov.get("override_assigned") or 0)
+                except Exception as ove:
+                    logger.warning(f"Could not query assignment override stats: {ove}")
+
+                try:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*) AS total_evals,
+                            SUM(CASE WHEN eligibility_status = 'ELIGIBLE' THEN 1 ELSE 0 END) AS eligible_cnt,
+                            SUM(CASE WHEN eligibility_status != 'ELIGIBLE' THEN 1 ELSE 0 END) AS ineligible_cnt,
+                            MAX(evaluated_at) AS last_eval_at
+                        FROM eligibility_evaluations
+                    """)
+                    ev = serialize_sql_row(cursor.fetchone() or {})
+                    production_usage["total_eligibility_evaluations"] = int(ev.get("total_evals") or 0)
+                    production_usage["eligible_decisions"] = int(ev.get("eligible_cnt") or 0)
+                    production_usage["ineligible_decisions"] = int(ev.get("ineligible_cnt") or 0)
+                    production_usage["last_evaluation_at"] = ev.get("last_eval_at")
+                except Exception as eve:
+                    logger.warning(f"Could not query eligibility_evaluations stats: {eve}")
         except Exception as pe:
             logger.warning(f"Could not query production ML usage stats: {pe}")
         finally:
@@ -937,6 +1142,9 @@ def platform_ml_governance():
                 "framework": "scikit-learn Pipeline (ColumnTransformer(StandardScaler) + LogisticRegression)",
                 "decision_threshold": model_info.get("decision_threshold", meta_json.get("threshold", 0.60)),
                 "decision_rule": (meta_json.get("model_configuration") or {}).get("decision_rule"),
+                "intercept": intercept,
+                "collinearity_improvements": collinearity_improvements,
+                "advisory_tiers": advisory_tiers,
                 "features_count": len(STAGE2_V3_FEATURES),
                 "features": feature_details,
             },
@@ -960,6 +1168,8 @@ def platform_ml_governance():
                     "ece_10bin": lr_metrics.get("ece_10bin_mean"),
                 },
                 "confusion_matrix_oof_tau060": cm_tau60,
+                "confusion_matrix_oof_tau050": cm_tau50,
+                "model_benchmarks": model_benchmarks,
                 "threshold_selection_method": (meta_json.get("threshold_selection") or {}).get("method"),
             },
             "production_usage": production_usage,

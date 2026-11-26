@@ -511,7 +511,7 @@ export const AssessmentPage = () => {
                   <div className="sm:text-right">
                     <span className="text-xs font-semibold text-slate-400 block">Compensation</span>
                     <span className="text-base font-bold text-emerald-400 font-mono">
-                      {task.payout || '$30 - $40 / hr'}
+                      {task.payout || 'Competitive (KES)'}
                     </span>
                   </div>
                 </div>

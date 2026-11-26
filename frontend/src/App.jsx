@@ -8,9 +8,13 @@ import { ProfilePage } from './pages/ProfilePage';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { PlatformAdminDashboard } from './pages/PlatformAdminDashboard';
 import { CreateTaskPage } from './pages/CreateTaskPage';
+import { TaskApplicantsPage } from './pages/TaskApplicantsPage';
 import { AssessmentPage } from './pages/AssessmentPage';
 import { AssessmentResultsPage } from './pages/AssessmentResultsPage';
 import { SupervisorVerifyPage } from './pages/SupervisorVerifyPage';
+import { TaskDetailsPage } from './pages/TaskDetailsPage';
+import { AssignmentDetailsPage } from './pages/AssignmentDetailsPage';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 // Helper to check whether user has platform administrator role
 const isPlatformAdminRole = (userRole) =>
@@ -81,8 +85,9 @@ const PublicOnlyRoute = ({ children }) => {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <BrowserRouter>
+    <ErrorBoundary>
+      <AuthProvider>
+        <BrowserRouter>
         <Routes>
           {/* Default and Login */}
           <Route
@@ -127,6 +132,38 @@ export default function App() {
             element={
               <ProtectedRoute allowedRole="Agent">
                 <AgentDashboard />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/tasks/:taskId"
+            element={
+              <ProtectedRoute allowedRole="Agent">
+                <TaskDetailsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/agent/tasks/:taskId"
+            element={
+              <ProtectedRoute allowedRole="Agent">
+                <TaskDetailsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/assignments/:assignmentId"
+            element={
+              <ProtectedRoute allowedRole="Agent">
+                <AssignmentDetailsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/agent/assignments/:assignmentId"
+            element={
+              <ProtectedRoute allowedRole="Agent">
+                <AssignmentDetailsPage />
               </ProtectedRoute>
             }
           />
@@ -213,6 +250,14 @@ export default function App() {
               </ProtectedRoute>
             }
           />
+          <Route
+            path="/workforce/tasks/:taskId/applicants"
+            element={
+              <ProtectedRoute allowedRole="Workforce Officer">
+                <TaskApplicantsPage />
+              </ProtectedRoute>
+            }
+          />
 
           {/* Backward-Compatible Admin Redirects */}
           <Route
@@ -228,6 +273,14 @@ export default function App() {
             element={<Navigate to="/workforce/tasks/:taskId/edit" replace />}
           />
           <Route
+            path="/admin/tasks/:taskId/applicants"
+            element={
+              <ProtectedRoute allowedRole="Workforce Officer">
+                <TaskApplicantsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/admin"
             element={<Navigate to="/workforce/dashboard" replace />}
           />
@@ -237,5 +290,6 @@ export default function App() {
         </Routes>
       </BrowserRouter>
     </AuthProvider>
+    </ErrorBoundary>
   );
 }

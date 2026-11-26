@@ -14,6 +14,7 @@ UUID keys outside static web roots, and served only through authenticated,
 RBAC-authorized endpoints with `X-Content-Type-Options: nosniff`.
 """
 
+import hashlib
 import os
 import re
 import uuid
@@ -119,11 +120,14 @@ def validate_and_save_certificate_file(file_storage) -> dict:
     with open(target_path, "wb") as f:
         f.write(raw_bytes)
 
+    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
     return {
         "original_name": original_name,
         "storage_key": storage_key,
         "mime_type": detected_mime,
         "size_bytes": size_bytes,
+        "sha256": file_sha256,
     }
 
 

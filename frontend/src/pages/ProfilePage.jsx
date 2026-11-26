@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   LayoutGrid, 
   User, 
@@ -20,7 +20,6 @@ import {
   ChevronLeft,
   ChevronRight,
   LogOut, 
-  Bell, 
   Sparkles, 
   Check, 
   Lock, 
@@ -40,17 +39,30 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { competencyService } from '../services/competencyService';
+import { NotificationBell } from '../components/dashboard/NotificationBell';
 
 export const ProfilePage = () => {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const fileInputRef = useRef(null);
 
   // Sidebar collapse/expand state
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
 
   // Active Tab state: 'personal' | 'experience' | 'certifications'
-  const [activeTab, setActiveTab] = useState('personal');
+  const validTabs = ['personal', 'experience', 'certifications'];
+  const requestedTab = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState(
+    validTabs.includes(requestedTab) ? requestedTab : 'personal'
+  );
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    if (tabParam && validTabs.includes(tabParam)) {
+      setActiveTab(tabParam);
+    }
+  }, [searchParams]);
 
   // Navigation & Dropdown states
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
@@ -113,6 +125,7 @@ export const ProfilePage = () => {
     max_file_size_bytes: 5 * 1024 * 1024,
     allowed_extensions: ['pdf', 'jpg', 'jpeg', 'png']
   });
+  const [certModalError, setCertModalError] = useState(null);
   const [certForm, setCertForm] = useState({
     certification_id: '',
     certification_name: '',
@@ -123,17 +136,8 @@ export const ProfilePage = () => {
     expiry_date: ''
   });
 
-  // Skills & Specialisations state
+  // Certification catalogue for accredited dropdown
   const [certificationCatalogue, setCertificationCatalogue] = useState([]);
-  const [skillsCatalogue, setSkillsCatalogue] = useState([]);
-  const [availableCategories, setAvailableCategories] = useState([]);
-  const [agentSkills, setAgentSkills] = useState([]);
-  const [selectedCategoryIds, setSelectedCategoryIds] = useState([]);
-  const [skillSearch, setSkillSearch] = useState('');
-  const [skillCategoryFilter, setSkillCategoryFilter] = useState('ALL');
-  const [selectedProficiency, setSelectedProficiency] = useState('INTERMEDIATE');
-  const [isSavingSkills, setIsSavingSkills] = useState(false);
-  const [isSavingCategories, setIsSavingCategories] = useState(false);
 
   // Delete Confirmation state
   const [deleteDialog, setDeleteDialog] = useState({
@@ -160,12 +164,11 @@ export const ProfilePage = () => {
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const [profileRes, expRes, certRes, catalogueRes, profileSkillsRes] = await Promise.all([
+      const [profileRes, expRes, certRes, catalogueRes] = await Promise.all([
         competencyService.getProfile().catch(() => null),
         competencyService.getExperiences().catch(() => null),
         competencyService.getCertifications().catch(() => null),
-        competencyService.getSkillsCatalogue().catch(() => null),
-        competencyService.getProfileSkills().catch(() => null)
+        competencyService.getSkillsCatalogue().catch(() => null)
       ]);
 
       if (profileRes?.data) {
@@ -193,17 +196,10 @@ export const ProfilePage = () => {
       }
 
       if (catalogueRes?.data) {
-        setSkillsCatalogue(catalogueRes.data.skills || []);
-        setAvailableCategories(catalogueRes.data.categories || []);
         setCertificationCatalogue(catalogueRes.data.certifications || []);
         if (catalogueRes.data.upload_policy) {
           setUploadPolicy(catalogueRes.data.upload_policy);
         }
-      }
-
-      if (profileSkillsRes?.data) {
-        setAgentSkills(profileSkillsRes.data.skills || []);
-        setSelectedCategoryIds((profileSkillsRes.data.categories || []).map(c => c.category_id));
       }
     } catch {
       setErrorMessage('Failed to load profile details. Please check connection and refresh.');
@@ -356,6 +352,7 @@ export const ProfilePage = () => {
     setRemoveExistingDoc(false);
     setCertFile(null);
     setCertUploadProgress(0);
+    setCertModalError(null);
     setCertForm({
       certification_id: '',
       certification_name: '',
@@ -379,6 +376,7 @@ export const ProfilePage = () => {
     setRemoveExistingDoc(false);
     setCertFile(null);
     setCertUploadProgress(0);
+    setCertModalError(null);
     setCertForm({
       certification_id: cert.certification_id ? String(cert.certification_id) : '',
       certification_name: cert.certification_name || '',
@@ -394,16 +392,19 @@ export const ProfilePage = () => {
   const handleCertFileChange = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setCertModalError(null);
     const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
     const allowedExts = uploadPolicy?.allowed_extensions || ['pdf', 'jpg', 'jpeg', 'png'];
     if (!allowedExts.includes(ext)) {
-      showNotification('Unsupported file format. Please select a PDF, JPG/JPEG, or PNG file.', 'error');
+      setCertModalError(
+        `Unsupported file format (${ext ? `.${ext}` : 'unknown'}). Please upload a genuine PDF, JPG/JPEG, or PNG file (WebP/HEIC/renamed images are rejected).`
+      );
       e.target.value = '';
       return;
     }
     const maxBytes = uploadPolicy?.max_file_size_bytes || (5 * 1024 * 1024);
     if (file.size > maxBytes) {
-      showNotification(`File exceeds the maximum limit of ${(maxBytes / (1024 * 1024)).toFixed(1)} MB.`, 'error');
+      setCertModalError(`File exceeds the maximum limit of ${(maxBytes / (1024 * 1024)).toFixed(1)} MB.`);
       e.target.value = '';
       return;
     }
@@ -425,18 +426,19 @@ export const ProfilePage = () => {
   // Certification form submission (new or resubmission, with optional file upload)
   const handleAddCertification = async (e) => {
     e.preventDefault();
+    setCertModalError(null);
     if (!certForm.certification_name.trim() || !certForm.issue_date) {
-      showNotification('Please provide Certification Name and Issue Date.', 'error');
+      setCertModalError('Please provide Certification Name and Issue Date.');
       return;
     }
     if (!certForm.certificate_number.trim()) {
-      showNotification('Please provide a Certificate or Credential ID.', 'error');
+      setCertModalError('Please provide a Certificate or Credential ID.');
       return;
     }
     const hasUrl = Boolean(certForm.credential_url.trim());
     const hasDocAfterEdit = Boolean(certFile) || (Boolean(editingCertId) && editingCertHasDoc && !removeExistingDoc);
     if (!hasUrl && !hasDocAfterEdit) {
-      showNotification('Provide either a Verification URL or upload a supporting certificate document (PDF/JPG/PNG).', 'error');
+      setCertModalError('Provide either a Verification URL or upload a supporting certificate document (PDF/JPG/PNG).');
       return;
     }
 
@@ -468,64 +470,9 @@ export const ProfilePage = () => {
       resetCertModalState();
       await loadProfileData();
     } catch (err) {
-      showNotification(err?.message || err?.data?.error || err?.response?.data?.error || 'Failed to submit certification.', 'error');
+      setCertModalError(err?.message || err?.data?.error || err?.response?.data?.error || 'Failed to submit certification.');
     } finally {
       setIsSavingCert(false);
-    }
-  };
-
-  // Skills & Specialisations handlers
-  const handleAddSkill = async (skillId) => {
-    setIsSavingSkills(true);
-    try {
-      const res = await competencyService.addProfileSkill({
-        skill_id: skillId,
-        proficiency_level: selectedProficiency
-      });
-      if (res?.data) {
-        setAgentSkills(res.data.skills || []);
-      }
-      showNotification('Skill added to your profile (marked as Self-Declared).', 'success');
-    } catch (err) {
-      showNotification(err?.message || 'Failed to add skill.', 'error');
-    } finally {
-      setIsSavingSkills(false);
-    }
-  };
-
-  const handleRemoveSkill = async (skillId) => {
-    setIsSavingSkills(true);
-    try {
-      const res = await competencyService.removeProfileSkill(skillId);
-      if (res?.data) {
-        setAgentSkills(res.data.skills || []);
-      }
-      showNotification('Skill removed from your profile.', 'success');
-    } catch (err) {
-      showNotification(err?.message || 'Failed to remove skill.', 'error');
-    } finally {
-      setIsSavingSkills(false);
-    }
-  };
-
-  const handleToggleCategory = (categoryId) => {
-    setSelectedCategoryIds((prev) =>
-      prev.includes(categoryId) ? prev.filter((id) => id !== categoryId) : [...prev, categoryId]
-    );
-  };
-
-  const handleSaveCategories = async () => {
-    setIsSavingCategories(true);
-    try {
-      const res = await competencyService.updateProfileCategories(selectedCategoryIds);
-      if (res?.data) {
-        setSelectedCategoryIds((res.data.categories || []).map(c => c.category_id));
-      }
-      showNotification('Task category specialisations updated.', 'success');
-    } catch (err) {
-      showNotification(err?.message || 'Failed to update specialisations.', 'error');
-    } finally {
-      setIsSavingCategories(false);
     }
   };
 
@@ -680,13 +627,7 @@ export const ProfilePage = () => {
 
         {/* Right: Notifications & User Profile */}
         <div className="flex items-center gap-3 sm:gap-4">
-          <button 
-            type="button"
-            className="p-2 text-slate-400 hover:text-white hover:bg-[#151f38] rounded-xl transition-colors relative"
-            aria-label="Notifications"
-          >
-            <Bell className="w-4 h-4" />
-          </button>
+          <NotificationBell />
 
           {/* User Profile Pill & Dropdown */}
           <div className="relative">
@@ -760,9 +701,9 @@ export const ProfilePage = () => {
       {/* MAIN CONTAINER: SIDEBAR + CONTENT */}
       {/* ================================================================= */}
       <div className="flex-1 flex max-w-[1600px] w-full mx-auto relative">
-        {/* Left Collapsible Sidebar */}
+        {/* Left Collapsible Sticky Sidebar */}
         <aside 
-          className={`bg-[#080d1a] border-r border-[#1b2542] flex flex-col justify-between p-3.5 shrink-0 transition-all duration-300 ease-in-out relative ${
+          className={`bg-[#080d1a] border-r border-[#1b2542] flex flex-col justify-between p-3.5 shrink-0 transition-all duration-300 ease-in-out sticky top-16 h-[calc(100vh-4rem)] overflow-y-auto ${
             isSidebarCollapsed ? 'w-20' : 'w-56 lg:w-60'
           }`}
         >
@@ -797,6 +738,45 @@ export const ProfilePage = () => {
               {!isSidebarCollapsed && <span>Dashboard</span>}
             </button>
 
+            {/* Assigned Tasks Link */}
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard?tab=assigned')}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#121a30] transition-colors cursor-pointer ${
+                isSidebarCollapsed ? 'justify-center' : ''
+              }`}
+              title="My Assigned Tasks"
+            >
+              <Briefcase className="w-4 h-4 text-emerald-400 shrink-0" />
+              {!isSidebarCollapsed && <span>Assigned Tasks</span>}
+            </button>
+
+            {/* Available Tasks Link */}
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard?tab=available')}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#121a30] transition-colors cursor-pointer ${
+                isSidebarCollapsed ? 'justify-center' : ''
+              }`}
+              title="Available Tasks"
+            >
+              <ListChecks className="w-4 h-4 text-slate-400 shrink-0" />
+              {!isSidebarCollapsed && <span>Available Tasks</span>}
+            </button>
+
+            {/* My Applications Link */}
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard?tab=applications')}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#121a30] transition-colors cursor-pointer ${
+                isSidebarCollapsed ? 'justify-center' : ''
+              }`}
+              title="My Applications"
+            >
+              <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+              {!isSidebarCollapsed && <span>My Applications</span>}
+            </button>
+
             {/* My Profile Link (Active Glowing Pill) */}
             <button
               type="button"
@@ -808,19 +788,6 @@ export const ProfilePage = () => {
             >
               <User className="w-4 h-4 text-white shrink-0" />
               {!isSidebarCollapsed && <span>My Profile</span>}
-            </button>
-
-            {/* Tasks Link */}
-            <button
-              type="button"
-              onClick={() => navigate('/tasks')}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#121a30] transition-colors cursor-pointer ${
-                isSidebarCollapsed ? 'justify-center' : ''
-              }`}
-              title="Tasks"
-            >
-              <ListChecks className="w-4 h-4 text-slate-400 shrink-0" />
-              {!isSidebarCollapsed && <span>Tasks</span>}
             </button>
           </div>
 
@@ -1044,18 +1011,6 @@ export const ProfilePage = () => {
               }`}
             >
               Certifications
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('skills')}
-              className={`pb-3 text-sm font-semibold transition-all relative cursor-pointer ${
-                activeTab === 'skills'
-                  ? 'text-white border-b-2 border-indigo-500 shadow-[0_4px_12px_rgba(99,102,241,0.5)]'
-                  : 'text-[#8d97b8] hover:text-white border-b-2 border-transparent'
-              }`}
-            >
-              Skills &amp; Specialisations
             </button>
           </div>
 
@@ -1701,212 +1656,6 @@ export const ProfilePage = () => {
               </div>
             </div>
           )}
-
-          {/* ================================================================= */}
-          {/* TAB 4: SKILLS & SPECIALISATIONS */}
-          {/* ================================================================= */}
-          {activeTab === 'skills' && (
-            <div className="bg-[#0b1020]/90 border border-[#24335c]/80 rounded-2xl p-6 sm:p-8 shadow-[0_0_30px_rgba(15,23,42,0.8)] backdrop-blur-xl space-y-6">
-              <div className="pb-3 border-b border-[#1b2542]">
-                <h2 className="text-lg font-bold font-sora text-white">Skills &amp; Task Specialisations</h2>
-                <p className="text-xs text-[#8d97b8] mt-0.5">
-                  Select your preferred task categories and declare skills from the standardised VerifyMesh catalogue to improve relevant task discovery.
-                </p>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Self-Declared vs Verified:</strong> Skills added here are <strong>Self-Declared</strong> and help match you with relevant tasks. Mandatory task eligibility continues to require verified certifications, verified work experience, and passed competency assessments.
-                </span>
-              </div>
-
-              {/* Category Specialisations */}
-              <div className="p-5 rounded-xl bg-[#0e162d] border border-[#232f52] space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-indigo-400" />
-                      <span>Task Category Specialisations</span>
-                    </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">Choose the operational domains you specialise in.</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSaveCategories}
-                    disabled={isSavingCategories}
-                    className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white hover:brightness-110 cursor-pointer disabled:opacity-50 flex items-center gap-1.5 self-start sm:self-auto"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>{isSavingCategories ? 'Saving...' : 'Save Specialisations'}</span>
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  {availableCategories.map((cat) => {
-                    const isSelected = selectedCategoryIds.includes(cat.category_id);
-                    return (
-                      <button
-                        key={cat.category_id}
-                        type="button"
-                        onClick={() => handleToggleCategory(cat.category_id)}
-                        className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-indigo-950/50 border-indigo-500 text-white shadow-[0_0_12px_rgba(99,102,241,0.25)]'
-                            : 'bg-[#080d1c] border-[#232f52] text-slate-300 hover:border-indigo-500/40'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-bold">{cat.category_name}</span>
-                          {isSelected && <CheckCircle2 className="w-4 h-4 text-indigo-400 shrink-0" />}
-                        </div>
-                        {cat.description && (
-                          <p className="text-[11px] text-slate-400 mt-1">{cat.description}</p>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Current Agent Skills */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-bold text-white">Your Declared Skills ({agentSkills.length})</h3>
-                {agentSkills.length > 0 ? (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {agentSkills.map((sk) => (
-                      <div
-                        key={sk.skill_id}
-                        className="p-3.5 rounded-xl bg-[#0e162d] border border-[#232f52] flex items-start justify-between gap-3"
-                      >
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-bold text-white">{sk.skill_name}</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
-                              {sk.category_name}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">
-                              {sk.proficiency_level}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/50 text-amber-300 border border-amber-500/30">
-                              Self-Declared
-                            </span>
-                            {sk.has_category_certification && (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950/50 text-emerald-300 border border-emerald-500/30">
-                                Category Cert Verified
-                              </span>
-                            )}
-                            {sk.has_category_assessment_pass && (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-950/50 text-blue-300 border border-blue-500/30">
-                                Category Assessment Passed
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveSkill(sk.skill_id)}
-                          disabled={isSavingSkills}
-                          className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-rose-950/40 cursor-pointer disabled:opacity-50"
-                          title="Remove skill from profile"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="p-5 rounded-xl border border-dashed border-[#232f52] bg-[#0c1224] text-center text-xs text-slate-400">
-                    No skills added to your profile yet. Browse the catalogue below to add relevant skills.
-                  </div>
-                )}
-              </div>
-
-              {/* Browse Central Skills Catalogue */}
-              <div className="p-5 rounded-xl bg-[#0e162d] border border-[#232f52] space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-bold text-white">Browse Skills Catalogue</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">Select a proficiency level and add skills matching your background.</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <label className="text-[11px] font-semibold text-slate-400">Proficiency:</label>
-                    <select
-                      value={selectedProficiency}
-                      onChange={(e) => setSelectedProficiency(e.target.value)}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
-                    >
-                      <option value="BEGINNER">Beginner</option>
-                      <option value="INTERMEDIATE">Intermediate</option>
-                      <option value="ADVANCED">Advanced</option>
-                      <option value="EXPERT">Expert</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <div className="relative flex-1">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={skillSearch}
-                      onChange={(e) => setSkillSearch(e.target.value)}
-                      placeholder="Search skills by name or description..."
-                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
-                    />
-                  </div>
-                  <select
-                    value={skillCategoryFilter}
-                    onChange={(e) => setSkillCategoryFilter(e.target.value)}
-                    className="px-3 py-2 rounded-xl bg-[#080d1c] border border-[#232f52] text-xs text-white focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="ALL">All Categories</option>
-                    {availableCategories.map((c) => (
-                      <option key={c.category_id} value={String(c.category_id)}>{c.category_name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
-                  {skillsCatalogue
-                    .filter((s) => {
-                      const matchesCat = skillCategoryFilter === 'ALL' || String(s.category_id) === skillCategoryFilter;
-                      const q = skillSearch.trim().toLowerCase();
-                      const matchesQ = !q || s.skill_name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q);
-                      return matchesCat && matchesQ;
-                    })
-                    .map((s) => {
-                      const alreadyAdded = agentSkills.some((as) => as.skill_id === s.skill_id);
-                      return (
-                        <div
-                          key={s.skill_id}
-                          className="p-3 rounded-xl bg-[#080d1c] border border-[#232f52] flex items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white truncate">{s.skill_name}</p>
-                            <p className="text-[11px] text-slate-400 truncate">{s.category_name}{s.description ? ` — ${s.description}` : ''}</p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={alreadyAdded || isSavingSkills}
-                            onClick={() => handleAddSkill(s.skill_id)}
-                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
-                              alreadyAdded
-                                ? 'bg-emerald-950/40 text-emerald-400 border border-emerald-500/30 cursor-default'
-                                : 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40 hover:bg-indigo-600 hover:text-white'
-                            }`}
-                          >
-                            {alreadyAdded ? 'Added' : '+ Add'}
-                          </button>
-                        </div>
-                      );
-                    })}
-                </div>
-              </div>
-            </div>
-          )}
         </main>
       </div>
 
@@ -2132,6 +1881,26 @@ export const ProfilePage = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {certModalError && (
+              <div
+                role="alert"
+                className="mt-4 flex items-start justify-between gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{certModalError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCertModalError(null)}
+                  className="text-rose-300 hover:text-white shrink-0 cursor-pointer"
+                  aria-label="Dismiss error"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
 
             <form onSubmit={handleAddCertification} className="space-y-4 mt-4 text-xs sm:text-sm">
               {!editingCertId && certificationCatalogue.length > 0 && (

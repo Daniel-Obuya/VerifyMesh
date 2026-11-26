@@ -190,6 +190,52 @@ export const adminService = {
   },
 
   /**
+   * List formal assignment records across all tasks for Workforce Officer operations
+   * @param {string|null} [status] - Optional 'ASSIGNED' | 'COMPLETED' | 'CANCELLED'
+   * @returns {Promise<Object>}
+   */
+  async getAllAssignments(status = null) {
+    const suffix = status ? `?status=${encodeURIComponent(status)}` : '';
+    return api.get(`/admin/assignments${suffix}`);
+  },
+
+  /**
+   * List formal assignment records (ASSIGNED, COMPLETED, CANCELLED) for a task
+   * @param {number|string} taskId
+   * @returns {Promise<Object>}
+   */
+  async getTaskAssignments(taskId) {
+    return api.get(`/admin/tasks/${taskId}/assignments`);
+  },
+
+  /**
+   * Mark an active assignment as COMPLETED with optional notes and 1-5 rating
+   * @param {number|string} assignmentId
+   * @param {string} [completionNotes]
+   * @param {number|null} [performanceRating]
+   * @returns {Promise<Object>}
+   */
+  async completeTaskAssignment(assignmentId, completionNotes = '', performanceRating = null) {
+    const payload = {
+      completion_notes: completionNotes,
+    };
+    if (performanceRating !== null && performanceRating !== undefined && performanceRating !== '') {
+      payload.performance_rating = Number(performanceRating);
+    }
+    return api.post(`/admin/assignments/${assignmentId}/complete`, payload);
+  },
+
+  /**
+   * Cancel an active assignment by assignmentId and reopen task slot if applicable
+   * @param {number|string} assignmentId
+   * @param {string} [reason]
+   * @returns {Promise<Object>}
+   */
+  async cancelTaskAssignment(assignmentId, reason = '') {
+    return api.post(`/admin/assignments/${assignmentId}/cancel`, { reason });
+  },
+
+  /**
    * Update status of an application (e.g. Shortlisted, Rejected, Under Review)
    * @param {number|string} applicationId
    * @param {string} status

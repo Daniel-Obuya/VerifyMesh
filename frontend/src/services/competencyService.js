@@ -422,4 +422,53 @@ export const competencyService = {
   async getAgentApplications() {
     return api.get('/competency/applications');
   },
+
+  /**
+   * Fetch confirmed task assignments strictly belonging to the authenticated agent
+   * @param {string|null} [status] - Optional 'ASSIGNED' | 'COMPLETED' | 'CANCELLED'
+   * @returns {Promise<Object>}
+   */
+  async getAgentAssignments(status = null) {
+    const suffix = status ? `?status=${encodeURIComponent(status)}` : '';
+    return api.get(`/competency/assignments${suffix}`);
+  },
+
+  /**
+   * Fetch full assignment details strictly for the owning authenticated agent
+   * @param {number|string} assignmentId
+   * @returns {Promise<Object>}
+   */
+  async getAgentAssignmentDetail(assignmentId) {
+    return api.get(`/competency/assignments/${assignmentId}`);
+  },
+
+  /**
+   * Fetch persistent in-app notifications and unread count for the authenticated agent
+   * @param {number} [limit=25]
+   * @param {boolean} [unreadOnly=false]
+   * @returns {Promise<Object>}
+   */
+  async getNotifications(limit = 25, unreadOnly = false) {
+    const params = new URLSearchParams();
+    params.set('limit', String(limit));
+    if (unreadOnly) params.set('unread_only', 'true');
+    return api.get(`/competency/notifications?${params.toString()}`);
+  },
+
+  /**
+   * Mark a single notification as read
+   * @param {number|string} notificationId
+   * @returns {Promise<Object>}
+   */
+  async markNotificationRead(notificationId) {
+    return api.post(`/competency/notifications/${notificationId}/read`, {});
+  },
+
+  /**
+   * Mark all unread notifications for the authenticated agent as read
+   * @returns {Promise<Object>}
+   */
+  async markAllNotificationsRead() {
+    return api.post('/competency/notifications/read-all', {});
+  },
 };

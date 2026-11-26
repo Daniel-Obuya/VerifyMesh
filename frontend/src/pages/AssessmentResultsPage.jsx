@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   AlertCircle,
   RotateCcw,
-  AlertTriangle,
   Briefcase
 } from 'lucide-react';
 import { competencyService } from '../services/competencyService';
@@ -119,7 +118,7 @@ export const AssessmentResultsPage = () => {
           <button
             type="button"
             onClick={() => navigate('/dashboard')}
-            className="w-full py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold rounded-xl shadow-lg shadow-indigo-600/20 transition-all cursor-pointer"
+            className="w-full py-2.5 bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white text-xs font-semibold rounded-xl shadow-lg shadow-indigo-600/20 transition-all cursor-pointer"
           >
             Return to Dashboard
           </button>
@@ -137,26 +136,27 @@ export const AssessmentResultsPage = () => {
     score,
     passed,
     passing_score,
-    subscores = {},
-    prediction = {},
     task_eligibility = null
   } = attemptData;
 
   const isCompletedAttempt = attemptStatus === 'SUBMITTED' || attemptStatus === 'COMPLETED' || score !== null;
   const hasScore = score !== null && score !== undefined;
-  const formattedScore = hasScore ? `${score}%` : 'Not Assessed';
+  const numericScore = hasScore ? Number(score) : 0;
+  const numericPassMark = Number(passing_score ?? 70);
+  const scoreDisplay = hasScore
+    ? `${Number.isInteger(numericScore) ? numericScore : numericScore.toFixed(1)}%`
+    : '—';
+  const passMarkDisplay = Number.isInteger(numericPassMark) ? numericPassMark : numericPassMark.toFixed(1);
+  const clampedScore = Math.min(100, Math.max(0, numericScore));
+  const clampedPassMark = Math.min(100, Math.max(0, numericPassMark));
 
-  // ML Competency Evaluation: strictly reflect backend response without fabricating defaults
-  const competencyLabel = prediction?.competency_label || 'Not Evaluated';
-  const decisionLabel = prediction?.decision_label || 'Not Available';
-  const hasConfidence = prediction?.confidence !== null && prediction?.confidence !== undefined;
-  const confidenceDisplay = hasConfidence ? `${prediction.confidence}%` : 'Not Recorded';
-
-  // Build task-specific topic scores (or assessed topic score if no task)
   const requiredTopics = task_eligibility?.required_topics || [];
-  const passedTopicCount = requiredTopics.filter(rt => rt.status === 'Passed').length;
-  const mandatoryTopics = requiredTopics.filter(rt => rt.is_mandatory !== false);
-  const mandatoryPassedCount = mandatoryTopics.filter(rt => rt.status === 'Passed').length;
+  const prereqs = task_eligibility?.prerequisites || {};
+  const isAttemptLimitReached = task_eligibility?.state === 'Attempt Limit Reached';
+  const noPositionsLeft =
+    task_eligibility &&
+    ((typeof task_eligibility.remaining_positions === 'number' && task_eligibility.remaining_positions <= 0) ||
+      (task_eligibility.task_status && task_eligibility.task_status !== 'ACTIVE'));
 
   const normalizeTopicStatus = (rawStatus) => {
     if (rawStatus === 'Passed' || rawStatus === 'Failed' || rawStatus === 'Not Required') return rawStatus;
@@ -164,38 +164,70 @@ export const AssessmentResultsPage = () => {
     return rawStatus;
   };
 
-  // Subscore rows for Card 2: only display categories configured for the relevant task (or recorded subscores for general assessments)
-  const mlTopicRows = requiredTopics.length > 0
+  // Outcome Card copy & theme
+  const outcomeState = !isCompletedAttempt ? 'incomplete' : passed ? 'passed' : 'failed';
+  const outcomeTitle =
+    outcomeState === 'passed'
+      ? `You passed ${topic_name}`
+      : outcomeState === 'failed'
+      ? `You didn't pass ${topic_name}`
+      : `${topic_name} wasn't completed`;
+
+  const outcomeSubtitle =
+    outcomeState === 'passed'
+      ? `You met the ${passMarkDisplay}% pass mark. Your result is securely recorded.`
+      : outcomeState === 'failed'
+      ? isAttemptLimitReached
+        ? `You need ${passMarkDisplay}% to pass. You have used all available attempts for this topic.`
+        : `You need ${passMarkDisplay}% to pass. You can retake it whenever you're ready.`
+      : "No score was recorded for this attempt. You can start a new attempt whenever you're ready.";
+
+  // Card 2 footer summary
+  const getTaskEligibilityFootnote = () => {
+    if (!task_eligibility) return '';
+    if (applicationSuccess || task_eligibility.state === 'Application Submitted' || task_eligibility.state === 'Assigned') {
+      return 'Your application is on record with the Workforce Officer for this task.';
+    }
+    if (noPositionsLeft) {
+      return 'All positions for this task are currently filled or closed. Explore other open tasks from your dashboard.';
+    }
+    if (task_eligibility.can_apply) {
+      return 'All task requirements are verified. You are ready to submit your application.';
+    }
+    const certOk = prereqs.certification_met !== false;
+    const expOk = prereqs.experience_met !== false;
+    if (certOk && expOk && !passed && isCompletedAttempt) {
+      return `Your certification and work experience are verified. Pass the assessment with ${passMarkDisplay}% or higher to apply for this task.`;
+    }
+    if (task_eligibility.blocking_reason) {
+      return task_eligibility.blocking_reason;
+    }
+    return 'Complete any remaining verified requirements above to apply for this task.';
+  };
+
+  // Topic rows for Card 2 (use configured required_topics, or fall back to the assessed topic)
+  const topicChecklistRows = requiredTopics.length > 0
     ? requiredTopics.map((rt) => ({
-        key: rt.topic_id || rt.name,
-        label: rt.name || rt.topic_name,
-        value: rt.latest_score !== null && rt.latest_score !== undefined ? `${rt.latest_score}%` : 'Not Assessed',
+        key: rt.topic_id || rt.name || rt.topic_name,
+        name: rt.name || rt.topic_name,
+        status: normalizeTopicStatus(rt.status),
+        score: rt.latest_score ?? rt.score,
+        threshold: rt.passing_threshold ?? rt.passing_score ?? numericPassMark,
       }))
     : [
         {
-          key: 'assessed_topic',
-          label: topic_name || 'Assessed Topic',
-          value: hasScore ? `${score}%` : 'Not Assessed',
+          key: topic_id || 'assessed-topic',
+          name: topic_name || 'Assessment',
+          status: !isCompletedAttempt ? 'Not Started' : passed ? 'Passed' : 'Failed',
+          score: hasScore ? numericScore : null,
+          threshold: numericPassMark,
         },
-        ...(subscores.communication_score !== undefined && subscores.communication_score !== null
-          ? [{ key: 'comm', label: 'Communication', value: `${subscores.communication_score}%` }]
-          : []),
-        ...(subscores.product_knowledge_score !== undefined && subscores.product_knowledge_score !== null
-          ? [{ key: 'prod', label: 'Product Knowledge', value: `${subscores.product_knowledge_score}%` }]
-          : []),
-        ...(subscores.sales_skill_score !== undefined && subscores.sales_skill_score !== null
-          ? [{ key: 'sales', label: 'Sales Skill', value: `${subscores.sales_skill_score}%` }]
-          : []),
-        ...(subscores.customer_service_score !== undefined && subscores.customer_service_score !== null
-          ? [{ key: 'cs', label: 'Customer Service', value: `${subscores.customer_service_score}%` }]
-          : []),
-      ].slice(0, 4);
+      ];
 
-  const prereqs = task_eligibility?.prerequisites || {};
-  const noPositionsLeft =
-    task_eligibility &&
-    ((typeof task_eligibility.remaining_positions === 'number' && task_eligibility.remaining_positions <= 0) ||
-      (task_eligibility.task_status && task_eligibility.task_status !== 'ACTIVE'));
+  const isApplied = Boolean(
+    applicationSuccess ||
+      ['Application Submitted', 'Under Review', 'Shortlisted', 'Assigned'].includes(task_eligibility?.state)
+  );
 
   return (
     <div className="min-h-screen bg-[#070b14] text-[#e8ebf7] flex flex-col font-sans relative selection:bg-[#5a69f0]/40 selection:text-white">
@@ -244,10 +276,10 @@ export const AssessmentResultsPage = () => {
           {task_id && (
             <button
               type="button"
-              onClick={() => navigate(`/agent/assessment/${task_id}`)}
+              onClick={() => navigate(`/tasks/${task_id}`)}
               className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 transition-colors hidden sm:flex items-center gap-1 cursor-pointer"
             >
-              <span>View Task Requirements</span>
+              <span>View Task Details</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
@@ -258,315 +290,194 @@ export const AssessmentResultsPage = () => {
         </div>
       </header>
 
-      {/* Main Container */}
-      <main className="flex-1 py-8 px-4 sm:px-6 lg:px-8 max-w-5xl w-full mx-auto space-y-6 relative z-10">
-        {/* Outcome Banner */}
-        <div className={`p-6 sm:p-7 rounded-2xl border shadow-xl flex flex-col sm:flex-row items-center sm:items-start gap-5 ${
-          !isCompletedAttempt
-            ? 'bg-gradient-to-br from-slate-900/60 via-[#0b1020] to-[#080d1a] border-slate-600/40'
-            : passed
-            ? 'bg-gradient-to-br from-emerald-950/40 via-[#0b1020] to-[#080d1a] border-emerald-500/40'
-            : 'bg-gradient-to-br from-amber-950/40 via-[#0b1020] to-[#080d1a] border-amber-500/40'
-        }`}>
-          <div className={`w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 shadow-lg ${
-            !isCompletedAttempt
-              ? 'bg-slate-900/80 text-slate-300 border border-slate-600/40'
-              : passed
-              ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-500/40 shadow-emerald-500/10'
-              : 'bg-amber-950/80 text-amber-400 border border-amber-500/40 shadow-amber-500/10'
-          }`}>
-            {passed && isCompletedAttempt ? <CheckCircle2 className="w-7 h-7" /> : <AlertTriangle className="w-7 h-7" />}
-          </div>
+      {/* Main Centered Report */}
+      <main className="flex-1 py-8 sm:py-10 px-4 max-w-2xl w-full mx-auto space-y-5 relative z-10">
+        {/* CARD 1: ASSESSMENT OUTCOME & PRIMARY ACTION */}
+        <section
+          className={`bg-[#0b1020] rounded-2xl p-6 sm:p-7 shadow-xl border ${
+            outcomeState === 'passed'
+              ? 'border-emerald-500/35'
+              : outcomeState === 'failed'
+              ? 'border-amber-500/25'
+              : 'border-[#1b2542]'
+          }`}
+        >
+          {/* Status Pill */}
+          <span
+            className={`inline-flex items-center px-3 py-0.5 rounded-full text-xs font-semibold border ${
+              outcomeState === 'passed'
+                ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/40'
+                : outcomeState === 'failed'
+                ? 'bg-rose-950/60 text-rose-400 border-rose-500/35'
+                : 'bg-slate-900/80 text-slate-300 border-slate-700'
+            }`}
+          >
+            {outcomeState === 'passed' ? 'Passed' : outcomeState === 'failed' ? 'Failed' : attemptStatus || 'Incomplete'}
+          </span>
 
-          <div className="space-y-2 text-center sm:text-left flex-1">
-            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
-              <span className={`text-xs font-bold px-3 py-0.5 rounded-full border ${
-                !isCompletedAttempt
-                  ? 'bg-slate-900/70 text-slate-300 border-slate-600/40'
-                  : passed
-                  ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/40'
-                  : 'bg-amber-950/60 text-amber-300 border-amber-500/40'
-              }`}>
-                {!isCompletedAttempt
-                  ? `Assessment ${attemptStatus || 'Incomplete'}`
-                  : passed
-                  ? 'Topic Assessment Passed'
-                  : 'Passing Threshold Not Reached'}
+          {/* Headline & 1-line subtitle */}
+          <h1 className="font-sora text-xl sm:text-2xl font-bold text-white tracking-tight mt-3">
+            {outcomeTitle}
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
+            {outcomeSubtitle}
+          </p>
+
+          {/* Score + Pass Mark Bar */}
+          <div className="mt-6 space-y-2.5">
+            <div className="flex items-baseline justify-between gap-4">
+              <span
+                className={`font-sora text-3xl font-bold tracking-tight ${
+                  outcomeState === 'passed'
+                    ? 'text-emerald-400'
+                    : outcomeState === 'failed'
+                    ? 'text-amber-400'
+                    : 'text-slate-400'
+                }`}
+              >
+                {scoreDisplay}
               </span>
-              <span className="text-xs text-slate-400 font-medium">
-                Topic: <strong className="text-white">{topic_name}</strong>
+              <span className="text-xs font-medium text-slate-400">
+                Pass mark <strong className="text-indigo-400 font-semibold">{passMarkDisplay}%</strong>
               </span>
             </div>
 
-            <h1 className="text-xl sm:text-2xl font-bold font-sora text-white tracking-tight">
-              {isCompletedAttempt
-                ? `Score: ${formattedScore} • ${passed ? 'Threshold Satisfied' : 'Below Threshold'}`
-                : `Assessment Incomplete (${attemptStatus || 'Not Submitted'})`}
-            </h1>
+            <div className="relative h-2 rounded-full bg-[#1a2238] overflow-visible">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  outcomeState === 'passed'
+                    ? 'bg-emerald-400'
+                    : outcomeState === 'failed'
+                    ? 'bg-amber-400'
+                    : 'bg-slate-600'
+                }`}
+                style={{ width: `${clampedScore}%` }}
+              />
+              <div
+                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[2px] h-4 bg-indigo-400 rounded-full"
+                style={{ left: `${clampedPassMark}%` }}
+                title={`Pass mark: ${passMarkDisplay}%`}
+              />
+            </div>
+          </div>
 
-            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-2xl">
-              {!isCompletedAttempt ? (
-                <span>
-                  This assessment attempt was not completed ({attemptStatus}). No score was recorded. You can start a new attempt when ready.
-                </span>
-              ) : passed ? (
-                <span>
-                  Your assessment result met the required standard of &ge;{passing_score}% and has been recorded in your competency profile. Assessment performance is considered when determining eligibility for matching tasks, subject to their individual requirements.
-                </span>
+          {/* Primary Action Button + Short Note */}
+          <div className="mt-6 space-y-2.5">
+            {(!isCompletedAttempt || !passed) ? (
+              isAttemptLimitReached ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/dashboard')}
+                    className="w-full py-3 rounded-xl bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white font-semibold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <span>Return to Dashboard to Request Retake</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <p className="text-[11px] text-slate-400 text-center">
+                    You can submit a retake request from your dashboard for Workforce Officer review.
+                  </p>
+                </>
               ) : (
-                <span>
-                  Your score of {formattedScore} was below the required threshold of &ge;{passing_score}%. Review the topic requirements below and retake the assessment when ready.
-                </span>
-              )}
-            </p>
-          </div>
-        </div>
-
-        {/* =========================================================================
-           3-STAGE EVALUATION CARDS
-           1. Assessment Result (Authoritative Score)
-           2. ML Competency Evaluation (Stage 2 Advisory)
-           3. Task Eligibility (Authoritative Deterministic Rules Engine)
-           ========================================================================= */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          {/* STAGE 1: ASSESSMENT RESULT */}
-          <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 sm:p-6 shadow-xl flex flex-col justify-between space-y-4">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider gap-2">
-                <span className="text-indigo-400">1. Assessment Result</span>
-                <span className={!isCompletedAttempt ? 'text-slate-400' : passed ? 'text-emerald-400' : 'text-amber-400'}>
-                  {!isCompletedAttempt ? 'Incomplete' : passed ? 'Passed' : 'Failed'}
-                </span>
-              </div>
-
-              <div>
-                <span className="text-2xl sm:text-3xl font-bold font-sora text-white">{formattedScore}</span>
-                <span className="text-xs text-slate-400 block mt-0.5">
-                  Required Threshold: &ge;{passing_score}%
-                </span>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#080d1a]/80 border border-[#1b2542] space-y-2 text-xs">
-                <div className="flex justify-between gap-2">
-                  <span className="text-slate-400">Topic Assessed:</span>
-                  <span className="font-semibold text-white text-right">{topic_name}</span>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <span className="text-slate-400">Grading Source:</span>
-                  <span className="font-semibold text-white text-right">Server Evaluated</span>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <span className="text-slate-400">Assessment Record:</span>
-                  <span className={`font-semibold text-right ${!isCompletedAttempt ? 'text-slate-400' : passed ? 'text-emerald-400' : 'text-amber-400'}`}>
-                    {!isCompletedAttempt ? 'Incomplete' : passed ? 'Recorded' : 'Retake Available'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-[#1b2542]">
-              {!isCompletedAttempt || !passed ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/agent/assessment/${task_id || 'general'}?topicId=${topic_id}`)}
+                    className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/15 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>{isCompletedAttempt ? `Retake ${topic_name}` : `Start ${topic_name}`}</span>
+                  </button>
+                  <p className="text-[11px] text-slate-400 text-center">
+                    Your previous attempt stays on record.
+                  </p>
+                </>
+              )
+            ) : !noPositionsLeft && task_eligibility?.next_topic_needed ? (
+              <>
                 <button
                   type="button"
-                  onClick={() => navigate(`/agent/assessment/${task_id || 'general'}?topicId=${topic_id}`)}
-                  className="w-full py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white font-semibold text-xs rounded-xl shadow-md shadow-amber-600/20 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                  onClick={() => navigate(`/agent/assessment/${task_id}?topicId=${task_eligibility.next_topic_needed.topic_id}`)}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white font-semibold text-sm shadow-lg shadow-indigo-600/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>{isCompletedAttempt ? 'Retake Topic Assessment' : 'Start New Attempt'}</span>
+                  <span>Continue to {task_eligibility.next_topic_needed.name}</span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
-              ) : (
-                <span className="text-[11px] text-emerald-400 font-medium flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Result securely recorded</span>
-                </span>
-              )}
-            </div>
-          </div>
-
-          {/* STAGE 2: ML COMPETENCY EVALUATION (ADVISORY ONLY) */}
-          <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 sm:p-6 shadow-xl flex flex-col justify-between space-y-4">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider gap-2">
-                <span className="text-indigo-400">2. ML Competency</span>
-                <span className="text-indigo-300">Advisory Only</span>
-              </div>
-
-              <div>
-                <span className="text-2xl sm:text-3xl font-bold font-sora text-white block leading-tight">
-                  {competencyLabel}
-                </span>
-                <span className="text-xs text-slate-400 block mt-1">
-                  Advisory Output: <strong className="text-white">{decisionLabel}</strong>
-                  {hasConfidence && <> &bull; Model Confidence: {confidenceDisplay}</>}
-                </span>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#080d1a]/80 border border-[#1b2542] space-y-1.5 text-xs">
-                <span className="font-semibold text-slate-300 block text-[11px]">
-                  {requiredTopics.length > 0 ? 'Task Assessment Scores:' : 'Recorded Topic Scores:'}
-                </span>
-                <div className="space-y-1 text-[11px] text-slate-300">
-                  {mlTopicRows.map((row) => (
-                    <div key={row.key} className="flex items-center justify-between gap-2">
-                      <span className="text-slate-400 truncate">{row.label}:</span>
-                      <strong className={row.value === 'Not Assessed' ? 'text-slate-500 font-medium' : 'text-white'}>
-                        {row.value}
-                      </strong>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-[#1b2542]">
-              <p className="text-[11px] text-slate-400 leading-snug">
-                Advisory ML evaluation only. It does not grant or revoke task eligibility.
-              </p>
-            </div>
-          </div>
-
-          {/* STAGE 3: TASK ELIGIBILITY (AUTHORITATIVE DETERMINISTIC ENGINE) */}
-          <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 sm:p-6 shadow-xl flex flex-col justify-between space-y-4">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider gap-2">
-                <span className="text-indigo-400">3. Task Eligibility</span>
-                {task_eligibility && (
-                  <span className={task_eligibility.can_apply ? 'text-emerald-400' : noPositionsLeft ? 'text-rose-400' : 'text-amber-400'}>
-                    {task_eligibility.can_apply ? 'Ready to Apply' : noPositionsLeft ? 'Closed' : 'Action Required'}
-                  </span>
-                )}
-              </div>
-
-              <div>
-                <span className="text-xl sm:text-2xl font-bold font-sora text-white leading-tight block">
-                  {task_eligibility?.state || (passed && isCompletedAttempt ? 'Prerequisites Pending' : 'Ineligible')}
-                </span>
-                <span className="text-xs text-slate-400 block mt-0.5">
-                  {task_title ? `Task: ${task_title}` : 'General Evaluation'}
-                </span>
-              </div>
-
-              {task_eligibility ? (
-                <div className="p-3 rounded-xl bg-[#080d1a]/80 border border-[#1b2542] space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Required Topics:</span>
-                    <span className={`font-semibold ${
-                      task_eligibility.all_topics_passed === 'Not Required'
-                        ? 'text-slate-400'
-                        : task_eligibility.all_topics_passed
-                        ? 'text-emerald-400'
-                        : 'text-amber-400'
-                    }`}>
-                      {task_eligibility.all_topics_passed === 'Not Required'
-                        ? 'Not Required'
-                        : task_eligibility.all_topics_passed
-                        ? '✓ Passed'
-                        : `${mandatoryPassedCount}/${mandatoryTopics.length || 1} Passed`}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Certification:</span>
-                    <span className={`font-semibold ${
-                      prereqs.certification_met ? 'text-emerald-400' : prereqs.certification_pending ? 'text-amber-400' : 'text-rose-400'
-                    }`}>
-                      {prereqs.certification_met ? '✓ Verified' : prereqs.certification_pending ? 'Pending Verification' : 'Required'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Experience:</span>
-                    <span className={`font-semibold ${
-                      prereqs.experience_met ? 'text-emerald-400' : prereqs.experience_pending ? 'text-amber-400' : 'text-amber-400'
-                    }`}>
-                      {prereqs.experience_met ? '✓ Verified' : prereqs.experience_pending ? 'Unverified / Pending' : 'Required'}
-                    </span>
-                  </div>
-                  {typeof task_eligibility.positions_count === 'number' && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-400">Open Positions:</span>
-                      <span className={`font-semibold ${noPositionsLeft ? 'text-rose-400' : 'text-emerald-400'}`}>
-                        {task_eligibility.remaining_positions} of {task_eligibility.positions_count} open
-                      </span>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Authoritative eligibility is determined per task using deterministic rules (topics, verified certifications, verified experience, and open positions).
+                <p className="text-[11px] text-slate-400 text-center">
+                  Pass the remaining required topic to become eligible for this task.
                 </p>
-              )}
-            </div>
-
-            <div className="pt-2 border-t border-[#1b2542]">
-              <span className="text-[11px] text-slate-400 block truncate" title={task_eligibility?.blocking_reason || ''}>
-                {task_eligibility?.blocking_reason || (task_eligibility?.can_apply ? 'All deterministic requirements satisfied.' : 'Deterministic rules determine eligibility.')}
-              </span>
-            </div>
+              </>
+            ) : !noPositionsLeft && task_eligibility?.can_apply && !isApplied ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleApply(task_id)}
+                  disabled={isApplying}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:brightness-110 disabled:opacity-50 text-white font-semibold text-sm shadow-lg shadow-emerald-600/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isApplying ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      <span>Submitting Application...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Briefcase className="w-4 h-4" />
+                      <span>Submit Application</span>
+                    </>
+                  )}
+                </button>
+                <p className="text-[11px] text-slate-400 text-center">
+                  All requirements are verified. Your application goes directly to the Workforce Officer.
+                </p>
+              </>
+            ) : task_eligibility && prereqs.certification_met === false && !prereqs.certification_pending ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigate('/profile?tab=certifications')}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white font-semibold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <span>Upload Required Certification</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <p className="text-[11px] text-slate-400 text-center">
+                  Your assessment is passed. Upload your certification to unlock this task.
+                </p>
+              </>
+            ) : task_eligibility && prereqs.experience_met === false && !prereqs.experience_pending ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigate('/profile?tab=experience')}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white font-semibold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <span>Log Work Experience</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <p className="text-[11px] text-slate-400 text-center">
+                  Your assessment is passed. Add verified work experience to meet task prerequisites.
+                </p>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigate('/dashboard')}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[#2942d9] to-[#5a6ef0] hover:brightness-110 text-white font-semibold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <span>Return to Dashboard</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <p className="text-[11px] text-slate-400 text-center">
+                  Your passing result stays recorded on your profile.
+                </p>
+              </>
+            )}
           </div>
-        </div>
+        </section>
 
-        {/* =========================================================================
-           TASK ASSESSMENT TOPICS PROGRESS (CONFIGURED FOR THIS TASK ONLY)
-           ========================================================================= */}
-        {task_eligibility && requiredTopics.length > 0 && (
-          <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 sm:p-6 shadow-xl space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h3 className="text-sm font-bold font-sora text-white uppercase tracking-wider">
-                Task Assessment Topics Progress ({task_title})
-              </h3>
-              <span className="text-xs font-semibold text-indigo-300">
-                {passedTopicCount} of {requiredTopics.length} Topics Passed
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              {requiredTopics.map((rt) => {
-                const normStatus = normalizeTopicStatus(rt.status);
-                const topicScore = rt.latest_score ?? rt.score;
-                const hasTopicScore = topicScore !== null && topicScore !== undefined;
-                const thresholdVal = rt.passing_threshold ?? rt.passing_score ?? 70;
-
-                return (
-                  <div
-                    key={rt.topic_id}
-                    className={`p-4 rounded-xl border flex items-center justify-between gap-3 ${
-                      normStatus === 'Passed'
-                        ? 'bg-emerald-950/20 border-emerald-500/40'
-                        : normStatus === 'Failed'
-                        ? 'bg-rose-950/15 border-rose-500/30'
-                        : 'bg-[#080d1a]/80 border-[#1b2542]'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <span className="text-xs font-bold text-white block truncate">{rt.name || rt.topic_name}</span>
-                      <span className="text-[11px] text-slate-400">
-                        Passing Threshold: &ge;{thresholdVal}%
-                        {rt.is_mandatory === false ? ' • Optional' : ' • Required'}
-                      </span>
-                    </div>
-
-                    <span className={`text-xs font-bold px-2.5 py-1 rounded-full border shrink-0 ${
-                      normStatus === 'Passed'
-                        ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/40'
-                        : normStatus === 'Failed'
-                        ? 'bg-rose-950/60 text-rose-400 border-rose-500/40'
-                        : normStatus === 'Not Required'
-                        ? 'bg-slate-900/70 text-slate-400 border-slate-700/50'
-                        : 'bg-amber-950/60 text-amber-300 border-amber-500/40'
-                    }`}>
-                      {normStatus === 'Passed'
-                        ? `✓ Passed${hasTopicScore ? ` (${topicScore}%)` : ''}`
-                        : normStatus === 'Failed'
-                        ? `✗ Failed${hasTopicScore ? ` (${topicScore}%)` : ''}`
-                        : normStatus}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Application Status Alerts */}
+        {/* Application Submission Alerts */}
         {applicationSuccess && (
           <div className="p-4 rounded-2xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs sm:text-sm flex items-center gap-3 shadow-lg">
             <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
@@ -581,76 +492,145 @@ export const AssessmentResultsPage = () => {
           </div>
         )}
 
-        {/* =========================================================================
-           PRIMARY CALL-TO-ACTION CONTAINER
-           ========================================================================= */}
-        <div className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-5 sm:p-6 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div>
-            <span className="text-xs font-bold text-indigo-400 uppercase tracking-wider block">Recommended Next Step</span>
-            <p className="text-xs sm:text-sm font-semibold text-white mt-0.5">
-              {noPositionsLeft ? (
-                'This task has no remaining open positions. Explore other active tasks on your dashboard.'
-              ) : task_eligibility?.next_topic_needed ? (
-                <span>Complete the remaining required assessment: <strong className="text-indigo-300">{task_eligibility.next_topic_needed.name}</strong></span>
-              ) : task_eligibility?.can_apply ? (
-                'All task requirements satisfied. You may submit your application.'
-              ) : !isCompletedAttempt || !passed ? (
-                'Retake the assessment when ready to meet the required passing threshold.'
-              ) : (
-                'Review your profile prerequisites or explore matching task opportunities.'
-              )}
-            </p>
-          </div>
+        {/* CARD 2: TASK ELIGIBILITY CHECKLIST */}
+        {task_eligibility && (
+          <section className="bg-[#0b1020] rounded-2xl border border-[#1b2542] p-6 sm:p-7 shadow-xl">
+            {/* Task Header */}
+            <div className="pb-4 border-b border-[#1b2542] flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-sora text-base font-bold text-white">
+                  {task_eligibility.task_title || task_title}
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {typeof task_eligibility.remaining_positions === 'number'
+                    ? task_eligibility.remaining_positions > 0
+                      ? `${task_eligibility.remaining_positions} position${task_eligibility.remaining_positions === 1 ? '' : 's'} open`
+                      : 'No positions remaining'
+                    : 'Task requirements'}
+                </p>
+              </div>
 
-          <div className="flex items-center gap-3 w-full sm:w-auto justify-end shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate('/dashboard')}
-              className="px-4 py-2 rounded-xl border border-[#1e2a4a] bg-[#151f38]/60 hover:bg-[#151f38] text-slate-300 hover:text-white font-semibold text-xs transition-all cursor-pointer"
-            >
-              Dashboard
-            </button>
+              <span
+                className={`px-3 py-0.5 rounded-full text-xs font-semibold border shrink-0 ${
+                  isApplied
+                    ? 'bg-blue-950/60 text-blue-300 border-blue-500/35'
+                    : task_eligibility.can_apply
+                    ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/35'
+                    : noPositionsLeft
+                    ? 'bg-slate-900/70 text-slate-400 border-slate-700'
+                    : 'bg-rose-950/60 text-rose-400 border-rose-500/35'
+                }`}
+              >
+                {isApplied
+                  ? 'Applied'
+                  : task_eligibility.can_apply
+                  ? 'Eligible'
+                  : noPositionsLeft
+                  ? 'Closed'
+                  : 'Not eligible'}
+              </span>
+            </div>
 
-            {!noPositionsLeft && task_eligibility?.next_topic_needed ? (
-              <button
-                type="button"
-                onClick={() => navigate(`/agent/assessment/${task_id}?topicId=${task_eligibility.next_topic_needed.topic_id}`)}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                <span>Continue: {task_eligibility.next_topic_needed.name}</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            ) : !noPositionsLeft && task_eligibility?.can_apply ? (
-              <button
-                type="button"
-                onClick={() => handleApply(task_id)}
-                disabled={isApplying}
-                className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-semibold text-xs shadow-lg shadow-emerald-600/30 transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                {isApplying ? (
-                  <>
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    <span>Submitting...</span>
-                  </>
-                ) : (
-                  <>
-                    <Briefcase className="w-3.5 h-3.5" />
-                    <span>Submit Application</span>
-                  </>
-                )}
-              </button>
-            ) : !isCompletedAttempt || !passed ? (
-              <button
-                type="button"
-                onClick={() => navigate(`/agent/assessment/${task_id || 'general'}?topicId=${topic_id}`)}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white font-semibold text-xs shadow-md shadow-amber-600/20 transition-all flex items-center gap-1.5 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Retake Assessment</span>
-              </button>
-            ) : null}
-          </div>
-        </div>
+            {/* Divided Requirements Rows */}
+            <div className="divide-y divide-[#1b2542]">
+              {/* Certification Row */}
+              <div className="py-3.5 flex items-center justify-between gap-3">
+                <span className="text-xs sm:text-sm font-semibold text-white">Certification</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {prereqs.certification_met ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-400 border border-emerald-500/35">
+                      ✓ Verified
+                    </span>
+                  ) : prereqs.certification_pending ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-500/35">
+                      Pending review
+                    </span>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/profile?tab=certifications')}
+                        className="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer"
+                      >
+                        Upload &rarr;
+                      </button>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-950/60 text-rose-400 border border-rose-500/35">
+                        ✗ Required
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Work Experience Row */}
+              <div className="py-3.5 flex items-center justify-between gap-3">
+                <span className="text-xs sm:text-sm font-semibold text-white">Work experience</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {prereqs.experience_met ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-400 border border-emerald-500/35">
+                      ✓ Verified
+                    </span>
+                  ) : prereqs.experience_pending ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-500/35">
+                      Pending review
+                    </span>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/profile?tab=experience')}
+                        className="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer"
+                      >
+                        Add &rarr;
+                      </button>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-950/60 text-rose-400 border border-rose-500/35">
+                        ✗ Required
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Assessment Topic Rows */}
+              {topicChecklistRows.map((row) => {
+                const rowScore = row.score !== null && row.score !== undefined
+                  ? `${Number.isInteger(Number(row.score)) ? Number(row.score) : Number(row.score).toFixed(1)}%`
+                  : null;
+                const rowThresh = Number.isInteger(Number(row.threshold)) ? Number(row.threshold) : Number(row.threshold).toFixed(1);
+
+                return (
+                  <div key={row.key} className="py-3.5 flex items-center justify-between gap-3">
+                    <span className="text-xs sm:text-sm font-semibold text-white">{row.name}</span>
+                    {row.status === 'Passed' ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-400 border border-emerald-500/35 shrink-0">
+                        ✓ Passed{rowScore ? ` – ${rowScore}` : ''}
+                      </span>
+                    ) : row.status === 'Failed' ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-950/60 text-rose-400 border border-rose-500/35 shrink-0">
+                        ✗ Failed{rowScore ? ` – ${rowScore}` : ''}
+                      </span>
+                    ) : row.status === 'Not Required' ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-900/70 text-slate-400 border border-slate-700 shrink-0">
+                        Not required
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-500/35 shrink-0">
+                        Needed (&ge;{rowThresh}%)
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Footer Guidance */}
+            <div className="pt-4 border-t border-[#1b2542]">
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {getTaskEligibilityFootnote()}
+              </p>
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );

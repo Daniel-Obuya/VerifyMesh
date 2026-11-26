@@ -30,3 +30,13 @@
 .brand-primary:hover {
   background-color: #31429e;
 }
+
+/* Native <dialog> modal scroll containment (pure CSS, no body overflow locking) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

@@ -622,6 +622,89 @@ def compute_rule_based_task_match(
 # 4. CERTIFICATE DOCUMENT RESUBMISSION, ACCESS & GOVERNANCE
 # =============================================================================
 
+def detect_and_log_duplicate_document(cur, user_id, cert_id, agent_id, doc_sha256):
+    """
+    Check if another agent already submitted a certificate document with the exact
+    same SHA-256 fingerprint and log an internal fraud audit event if matched.
+    Never exposes match details back to the submitting agent.
+    """
+    if not doc_sha256:
+        return []
+    cur.execute(
+        """
+        SELECT ac.agent_certification_id, ac.certificate_number, u.full_name AS agent_name
+        FROM agent_certifications ac
+        JOIN agents a ON ac.agent_id = a.agent_id
+        JOIN users u ON a.user_id = u.user_id
+        WHERE ac.document_sha256 = %s AND ac.agent_id != %s
+        """,
+        (doc_sha256, int(agent_id)),
+    )
+    matches = cur.fetchall()
+    if matches:
+        match_ids = ", ".join(str(m["agent_certification_id"]) for m in matches[:5])
+        log_audit_event(
+            user_id,
+            "CERTIFICATION_DUPLICATE_DOCUMENT_DETECTED",
+            "agent_certifications",
+            int(cert_id),
+            f"SHA-256 {doc_sha256[:12]}... matches {len(matches)} other-agent submission(s) (cert_id={match_ids})",
+            cursor=cur,
+        )
+    return matches
+
+
+def attach_duplicate_document_flags(cur, rows, sha_key="document_sha256", agent_id_key="agent_id"):
+    """
+    Bulk-check `rows` against all cross-agent submissions in `agent_certifications`
+    sharing the same `document_sha256`, attaching fraud metadata and stripping raw digests.
+    """
+    if not rows:
+        return rows
+
+    digests = sorted({r.get(sha_key) for r in rows if r.get(sha_key)})
+    by_digest = {}
+    if digests:
+        placeholders = ", ".join(["%s"] * len(digests))
+        cur.execute(
+            f"""
+            SELECT
+                ac.agent_certification_id,
+                ac.agent_id,
+                ac.certificate_number,
+                ac.status,
+                ac.document_sha256,
+                u.full_name AS agent_name
+            FROM agent_certifications ac
+            JOIN agents a ON ac.agent_id = a.agent_id
+            JOIN users u ON a.user_id = u.user_id
+            WHERE ac.document_sha256 IN ({placeholders})
+            """,
+            tuple(digests),
+        )
+        for m in cur.fetchall():
+            by_digest.setdefault(m["document_sha256"], []).append(m)
+
+    for item in rows:
+        digest = item.pop(sha_key, None)
+        own_agent_id = item.get(agent_id_key)
+        other_matches = [
+            {
+                "agent_certification_id": m["agent_certification_id"],
+                "agent_name": m["agent_name"],
+                "certificate_number": m["certificate_number"],
+                "status": m["status"],
+            }
+            for m in by_digest.get(digest, [])
+            if m["agent_id"] != own_agent_id
+        ] if digest else []
+        item["document_sha256_short"] = digest[:12] if digest else None
+        item["is_duplicate_document"] = bool(other_matches)
+        item["duplicate_match_count"] = len(other_matches)
+        item["duplicate_matches"] = other_matches
+    return rows
+
+
 def resubmit_agent_certification(user_id, cert_id, cert_data, doc_meta=None, remove_document=False):
     """
     Controlled resubmission/update workflow for PENDING or REJECTED credentials.
@@ -703,15 +786,17 @@ def resubmit_agent_certification(user_id, cert_id, cert_data, doc_meta=None, rem
                 new_key = doc_meta["storage_key"]
                 new_mime = doc_meta["mime_type"]
                 new_size = doc_meta["size_bytes"]
+                new_sha = doc_meta.get("sha256")
                 doc_sql = """
                     document_original_name = %s,
                     document_storage_key = %s,
                     document_mime_type = %s,
                     document_size_bytes = %s,
+                    document_sha256 = %s,
                     document_uploaded_at = NOW(),
                     document_uploaded_by = %s,
                 """
-                doc_params = [new_orig, new_key, new_mime, new_size, int(user_id)]
+                doc_params = [new_orig, new_key, new_mime, new_size, new_sha, int(user_id)]
                 if existing_key:
                     old_key_to_delete = existing_key
                 doc_audit = "CERTIFICATION_DOCUMENT_REPLACED" if existing_key else "CERTIFICATION_DOCUMENT_UPLOADED"
@@ -721,6 +806,7 @@ def resubmit_agent_certification(user_id, cert_id, cert_data, doc_meta=None, rem
                     document_storage_key = NULL,
                     document_mime_type = NULL,
                     document_size_bytes = NULL,
+                    document_sha256 = NULL,
                     document_uploaded_at = NULL,
                     document_uploaded_by = NULL,
                 """
@@ -782,6 +868,10 @@ def resubmit_agent_certification(user_id, cert_id, cert_data, doc_meta=None, rem
                     int(cert_id),
                     f"Certificate document action: {doc_audit}",
                     cursor=cur,
+                )
+            if doc_meta and doc_meta.get("sha256"):
+                detect_and_log_duplicate_document(
+                    cur, user_id, cert_id, existing["agent_id"], doc_meta["sha256"]
                 )
 
             conn.commit()
@@ -848,8 +938,23 @@ def get_platform_admin_credential_governance(days=30):
 
             cur.execute(
                 """
+                SELECT COUNT(*) AS cnt
+                FROM agent_certifications ac
+                WHERE ac.document_sha256 IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM agent_certifications ac2
+                      WHERE ac2.document_sha256 = ac.document_sha256
+                        AND ac2.agent_id != ac.agent_id
+                  )
+                """
+            )
+            summary["duplicate_flagged_count"] = int((cur.fetchone() or {}).get("cnt") or 0)
+
+            cur.execute(
+                """
                 SELECT
                     ac.agent_certification_id,
+                    ac.agent_id,
                     ac.certificate_number,
                     COALESCE(c.certification_name, ac.issuing_organization, 'Certification') AS certification_name,
                     ac.issuing_organization,
@@ -861,6 +966,7 @@ def get_platform_admin_credential_governance(days=30):
                     ac.document_original_name,
                     ac.document_mime_type,
                     ac.document_size_bytes,
+                    ac.document_sha256,
                     ac.document_uploaded_at,
                     (ac.credential_url IS NOT NULL AND ac.credential_url != '') AS has_url,
                     u.full_name AS agent_name,
@@ -882,6 +988,7 @@ def get_platform_admin_credential_governance(days=30):
                 item["has_document"] = bool(item.get("has_document"))
                 item["has_url"] = bool(item.get("has_url"))
                 recent.append(item)
+            attach_duplicate_document_flags(cur, recent)
 
             cur.execute(
                 """
@@ -897,7 +1004,8 @@ def get_platform_admin_credential_governance(days=30):
                     'CERTIFICATION_REJECTED',
                     'CERTIFICATION_DOCUMENT_UPLOADED',
                     'CERTIFICATION_DOCUMENT_REPLACED',
-                    'CERTIFICATION_DOCUMENT_REMOVED'
+                    'CERTIFICATION_DOCUMENT_REMOVED',
+                    'CERTIFICATION_DUPLICATE_DOCUMENT_DETECTED'
                 )
                   AND created_at >= DATE_SUB(NOW(), INTERVAL %s DAY)
                 GROUP BY DATE(created_at), action
